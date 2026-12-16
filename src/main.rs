@@ -64,6 +64,8 @@ mod app {
 
     impl App {
         pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+            // Texte non sélectionnable : un clic sur un libellé sélectionne la ligne du service.
+            cc.egui_ctx.style_mut(|s| s.interaction.selectable_labels = false);
             let (tx, rx) = channel();
             let mut app = App {
                 services: Vec::new(),
@@ -247,6 +249,73 @@ mod app {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum Icon {
+        Refresh,
+        Notebook,
+        Shield,
+    }
+
+    /// Bouton avec une icône dessinée en couleur (egui n'affiche pas les emoji en couleur).
+    fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str) -> egui::Response {
+        use egui::{pos2, vec2, Color32, Shape, Stroke};
+
+        let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 26.0), egui::Sense::click());
+        if ui.is_rect_visible(rect) {
+            let v = ui.style().interact(&resp);
+            ui.painter().rect(rect, 4.0, v.weak_bg_fill, v.bg_stroke);
+            let r = egui::Rect::from_center_size(rect.center(), vec2(18.0, 18.0));
+            let p = |x: f32, y: f32| pos2(r.min.x + x * r.width(), r.min.y + y * r.height());
+            let painter = ui.painter();
+            match icon {
+                Icon::Refresh => {
+                    let green = Color32::from_rgb(46, 160, 67);
+                    let c = r.center();
+                    let rad = r.width() * 0.38;
+                    let (a0, a1) = (-1.0f32, 4.4f32);
+                    let pts: Vec<_> = (0..=28)
+                        .map(|i| {
+                            let a = a0 + (a1 - a0) * i as f32 / 28.0;
+                            c + vec2(a.cos(), a.sin()) * rad
+                        })
+                        .collect();
+                    painter.add(Shape::line(pts, Stroke::new(2.4, green)));
+                    // pointe de flèche à la fin de l'arc
+                    let end = c + vec2(a1.cos(), a1.sin()) * rad;
+                    let t = vec2(-a1.sin(), a1.cos());
+                    let n = vec2(a1.cos(), a1.sin());
+                    painter.add(Shape::convex_polygon(
+                        vec![end + t * 6.0, end + n * 4.5, end - n * 4.5],
+                        green,
+                        Stroke::NONE,
+                    ));
+                }
+                Icon::Notebook => {
+                    let body = egui::Rect::from_min_max(p(0.22, 0.04), p(0.88, 0.96));
+                    painter.rect_filled(body, 2.0, Color32::from_rgb(52, 120, 220));
+                    for y in [0.28, 0.5, 0.72] {
+                        painter.line_segment([p(0.42, y), p(0.74, y)], Stroke::new(1.4, Color32::WHITE));
+                    }
+                    for y in [0.16, 0.38, 0.62, 0.84] {
+                        painter.circle(p(0.22, y), 2.2, Color32::from_rgb(250, 200, 60), Stroke::new(1.0, Color32::from_gray(90)));
+                    }
+                }
+                Icon::Shield => {
+                    // Bouclier UAC : quatre quartiers bleu / jaune.
+                    let blue = Color32::from_rgb(0, 120, 215);
+                    let yellow = Color32::from_rgb(255, 185, 0);
+                    let gap = Stroke::new(1.0, ui.visuals().panel_fill);
+                    let quad = |pts: Vec<egui::Pos2>, col: Color32| Shape::convex_polygon(pts, col, gap);
+                    painter.add(quad(vec![p(0.08, 0.12), p(0.5, 0.0), p(0.5, 0.5), p(0.08, 0.5)], blue));
+                    painter.add(quad(vec![p(0.5, 0.0), p(0.92, 0.12), p(0.92, 0.5), p(0.5, 0.5)], yellow));
+                    painter.add(quad(vec![p(0.08, 0.5), p(0.5, 0.5), p(0.5, 1.0)], yellow));
+                    painter.add(quad(vec![p(0.5, 0.5), p(0.92, 0.5), p(0.5, 1.0)], blue));
+                }
+            }
+        }
+        resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
     fn can(s: &ServiceInfo, a: Action) -> bool {
         match a {
             Action::Start => s.state == scm::ST_STOPPED,
@@ -278,30 +347,14 @@ mod app {
 
             egui::TopBottomPanel::top("bar").show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("⟳ Actualiser").clicked() {
+                    if icon_button(ui, Icon::Refresh, "Actualiser").clicked() {
                         do_reload = true;
                     }
-                    if ui.button("Exporter la liste…").clicked() {
+                    if icon_button(ui, Icon::Notebook, "Exporter la liste…").clicked() {
                         do_export = true;
                     }
-                    if ui.button("🛡 Relancer en administrateur").clicked() {
+                    if icon_button(ui, Icon::Shield, "Relancer en administrateur").clicked() {
                         do_admin = true;
-                    }
-                    ui.separator();
-                    let idle = !self.busy;
-                    for (txt, a) in [
-                        ("▶ Démarrer", Action::Start),
-                        ("■ Arrêter", Action::Stop),
-                        ("⏸ Suspendre", Action::Pause),
-                        ("⏵ Reprendre", Action::Resume),
-                        ("↻ Redémarrer", Action::Restart),
-                    ] {
-                        let ok = idle && sel.as_ref().map_or(false, |s| can(s, a));
-                        if ui.add_enabled(ok, egui::Button::new(txt)).clicked() {
-                            if let Some(s) = &sel {
-                                action = Some((s.name.clone(), a));
-                            }
-                        }
                     }
                     ui.separator();
                     ui.label("🔍");
