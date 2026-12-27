@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(not(windows))]
-compile_error!("services-rs ne fonctionne que sous Windows.");
+compile_error!("HyperServices ne fonctionne que sous Windows.");
 
 #[cfg(windows)]
 mod scm;
@@ -100,6 +100,7 @@ mod app {
         export: Option<egui::TextureHandle>,
         uac: Option<egui::TextureHandle>,
         copy: Option<egui::TextureHandle>,
+        more: Option<egui::TextureHandle>,
     }
 
     impl Icons {
@@ -109,8 +110,132 @@ mod app {
                 export: load_icon(ctx, "export", include_bytes!("../icon/export.png")),
                 uac: load_icon(ctx, "uac", include_bytes!("../icon/uac.png")),
                 copy: load_icon(ctx, "copy", include_bytes!("../icon/copy.png")),
+                more: load_icon(ctx, "more", include_bytes!("../icon/more-info.png")),
             }
         }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Scope {
+        All,
+        WindowsOnly,
+        ThirdPartyOnly,
+    }
+
+    /// Réglages enregistrés dans %APPDATA%\HyperServices\settings.ini.
+    struct Settings {
+        confirm_disable: bool,
+    }
+
+    impl Settings {
+        fn path() -> Option<std::path::PathBuf> {
+            let base = std::env::var_os("APPDATA")?;
+            Some(std::path::PathBuf::from(base).join("HyperServices").join("settings.ini"))
+        }
+
+        fn load() -> Self {
+            let mut st = Settings { confirm_disable: true };
+            if let Some(txt) = Self::path().and_then(|p| std::fs::read_to_string(p).ok()) {
+                for line in txt.lines() {
+                    if let Some(("confirm_disable", v)) = line.trim().split_once('=') {
+                        st.confirm_disable = v.trim() != "false";
+                    }
+                }
+            }
+            st
+        }
+
+        fn save(&self) {
+            if let Some(p) = Self::path() {
+                if let Some(dir) = p.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(p, format!("confirm_disable={}\r\n", self.confirm_disable));
+            }
+        }
+    }
+
+    /// Confirmation avant de désactiver un service.
+    struct Confirm {
+        name: String,
+        display: String,
+        critical: bool,
+        dont_ask: bool,
+        from_props: bool,
+        close: bool,
+    }
+
+    /// Services dont la désactivation peut empêcher Windows de démarrer ou de fonctionner.
+    fn is_critical(name: &str) -> bool {
+        const LIST: &[&str] = &[
+            "rpcss", "rpceptmapper", "dcomlaunch", "lsm", "samss", "eventlog", "plugplay", "power", "profsvc",
+            "usermanager", "winmgmt", "brokerinfrastructure", "systemeventsbroker", "gpsvc", "schedule",
+            "staterepository", "bfe", "mpssvc", "cryptsvc", "keyiso", "dhcp", "dnscache", "nsi", "nlasvc",
+            "lanmanworkstation", "trustedinstaller", "timebrokersvc", "coremessagingregistrar",
+            "dispbrokerdesktopsvc", "wcmsvc", "eventsystem", "netprofm", "storsvc", "wscsvc", "securityhealthservice",
+        ];
+        let n = name.to_lowercase();
+        LIST.contains(&n.as_str())
+    }
+
+    /// Boîte de dialogue modale (fond assombri). Renvoie Some(true) pour « Oui », Some(false) pour « Non ».
+    fn confirm_dialog(ctx: &egui::Context, c: &mut Confirm) -> Option<bool> {
+        let mut result = None;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("confirm_dim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                ui.painter().rect_filled(rect, 0.0, egui::Color32::from_black_alpha(150));
+            });
+        egui::Window::new("Confirmation")
+            .id(egui::Id::new("confirm_win"))
+            .title_bar(false)
+            .order(egui::Order::Tooltip)
+            .collapsible(false)
+            .resizable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .fixed_pos(screen.center())
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(format!("Désactiver « {} » ?", c.display)).strong().size(17.0));
+                if c.critical {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Attention : « {} » est un composant essentiel de Windows. Le désactiver peut empêcher Windows de démarrer ou de fonctionner correctement, ou rendre le système instable.",
+                            c.display
+                        ))
+                        .color(egui::Color32::from_rgb(235, 110, 90)),
+                    );
+                } else {
+                    ui.label("Un service désactivé ne peut plus être démarré, ni par vous, ni par Windows, ni par un autre programme.");
+                }
+                ui.label("Voulez-vous vraiment continuer ?");
+                if !c.critical {
+                    ui.checkbox(&mut c.dont_ask, "Ne plus afficher cette fenêtre");
+                }
+                ui.add_space(2.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 30.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(18.0, 5.0);
+                        if ui.button("Non").clicked() {
+                            result = Some(false);
+                        }
+                        if ui.button("Oui").clicked() {
+                            result = Some(true);
+                        }
+                    },
+                );
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            result = Some(false);
+        }
+        result
     }
 
     pub struct App {
@@ -126,6 +251,9 @@ mod app {
         loading: bool,
         props: Option<PropsDialog>,
         icons: Icons,
+        scope: Scope,
+        settings: Settings,
+        confirm: Option<Confirm>,
         tx: Sender<Msg>,
         rx: Receiver<Msg>,
         ctx: egui::Context,
@@ -151,6 +279,9 @@ mod app {
                 loading: false,
                 props: None,
                 icons: Icons::load(&cc.egui_ctx),
+                scope: Scope::All,
+                settings: Settings::load(),
+                confirm: None,
                 tx: tx.clone(),
                 rx,
                 ctx: cc.egui_ctx.clone(),
@@ -221,7 +352,23 @@ mod app {
             });
         }
 
-        fn apply_props(&mut self, close: bool) {
+        /// Prépare la confirmation de désactivation. Renvoie false si l'action peut continuer sans question.
+        fn ask_disable(&mut self, name: &str, from_props: bool, close: bool) -> bool {
+            let critical = is_critical(name);
+            if !critical && !self.settings.confirm_disable {
+                return false;
+            }
+            let display = self
+                .services
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.display.clone())
+                .unwrap_or_else(|| name.to_string());
+            self.confirm = Some(Confirm { name: name.to_string(), display, critical, dont_ask: false, from_props, close });
+            true
+        }
+
+        fn apply_props(&mut self, close: bool, confirmed: bool) {
             let Some(d) = self.props.as_mut() else { return };
             if !d.cur.local_system {
                 if d.cur.account.trim().is_empty() {
@@ -233,6 +380,12 @@ mod app {
                     return;
                 }
             }
+            let ask = !confirmed && d.cur.start_kind == StartKind::Disabled && d.orig.start_kind != StartKind::Disabled;
+            let nm = d.name.clone();
+            if ask && self.ask_disable(&nm, true, close) {
+                return;
+            }
+            let Some(d) = self.props.as_mut() else { return };
             d.error.clear();
             d.applying = true;
             let (old, new, pw) = (d.orig.clone(), d.cur.clone(), d.password.clone());
@@ -273,6 +426,8 @@ mod app {
             let busy = self.busy;
             let copy_tex = self.icons.copy.clone();
             let mut did_copy = false;
+            let mut confirm_p = if self.confirm.as_ref().map_or(false, |c| c.from_props) { self.confirm.take() } else { None };
+            let mut confirm_res: Option<bool> = None;
             let copied_recent = dlg.copied_at.map_or(false, |t| t.elapsed().as_secs_f32() < 1.5);
 
             let mut close = false;
@@ -596,6 +751,9 @@ mod app {
                     }
 
                 });
+                if let Some(c) = confirm_p.as_mut() {
+                    confirm_res = confirm_dialog(ctx, c);
+                }
                 if ctx.input(|i| i.viewport().close_requested()) {
                     close = true;
                 }
@@ -621,8 +779,21 @@ mod app {
                 return;
             }
             self.props = Some(dlg);
+            match confirm_res {
+                Some(true) => {
+                    if let Some(c) = confirm_p.take() {
+                        if c.dont_ask && !c.critical {
+                            self.settings.confirm_disable = false;
+                            self.settings.save();
+                        }
+                        self.apply_props(c.close, true);
+                    }
+                }
+                Some(false) => {}
+                None => self.confirm = confirm_p,
+            }
             if let Some(c) = apply {
-                self.apply_props(c);
+                self.apply_props(c, false);
             }
         }
 
@@ -727,8 +898,17 @@ mod app {
 
         fn rebuild_view(&mut self) {
             let f = self.filter.trim().to_lowercase();
+            let scope = self.scope;
             let mut v: Vec<usize> = (0..self.services.len())
-                .filter(|&i| f.is_empty() || self.services[i].key.contains(&f))
+                .filter(|&i| {
+                    let s = &self.services[i];
+                    let in_scope = match scope {
+                        Scope::All => true,
+                        Scope::WindowsOnly => s.system,
+                        Scope::ThirdPartyOnly => !s.system,
+                    };
+                    in_scope && (f.is_empty() || s.key.contains(&f))
+                })
                 .collect();
             let s = &self.services;
             let col = self.sort_col;
@@ -875,6 +1055,7 @@ mod app {
             let mut do_admin = false;
             let mut open_props: Option<String> = None;
             let mut filter_changed = false;
+            let mut scope_changed = false;
 
             let sel: Option<ServiceInfo> = self
                 .selected
@@ -882,7 +1063,7 @@ mod app {
                 .and_then(|n| self.services.iter().find(|s| &s.name == n).cloned());
 
             egui::TopBottomPanel::top("bar").show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     if icon_button(ui, self.icons.refresh.as_ref(), "Actualiser", "Actualiser").clicked() {
                         do_reload = true;
                     }
@@ -900,6 +1081,35 @@ mod app {
                     {
                         filter_changed = true;
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let scope = &mut self.scope;
+                        let settings = &mut self.settings;
+                        let menu = |ui: &mut egui::Ui| {
+                            ui.set_min_width(250.0);
+                            ui.label(egui::RichText::new("Afficher").strong());
+                            if ui.radio_value(scope, Scope::All, "Tous les services").changed() {
+                                scope_changed = true;
+                            }
+                            if ui.radio_value(scope, Scope::WindowsOnly, "Services Windows uniquement").changed() {
+                                scope_changed = true;
+                            }
+                            if ui.radio_value(scope, Scope::ThirdPartyOnly, "Services tiers uniquement (hors Windows)").changed() {
+                                scope_changed = true;
+                            }
+                            ui.separator();
+                            if ui.checkbox(&mut settings.confirm_disable, "Confirmer avant de désactiver un service").changed() {
+                                settings.save();
+                            }
+                        };
+                        let r = match self.icons.more.as_ref() {
+                            Some(t) => ui.menu_image_button(
+                                egui::ImageButton::new(egui::Image::new(t).fit_to_exact_size(egui::vec2(20.0, 20.0))),
+                                menu,
+                            ),
+                            None => ui.menu_button("...", menu),
+                        };
+                        r.response.on_hover_text("Plus d’options");
+                    });
                 });
             });
 
@@ -912,6 +1122,11 @@ mod app {
                         format!("{} (affichés)", self.view.len())
                     } else {
                         format!("{} (affichés) sur {}", self.view.len(), self.services.len())
+                    };
+                    let count = match self.scope {
+                        Scope::All => count,
+                        Scope::WindowsOnly => format!("{count} — services Windows"),
+                        Scope::ThirdPartyOnly => format!("{count} — services tiers"),
                     };
                     if self.status.is_empty() {
                         ui.label(count);
@@ -1060,7 +1275,7 @@ mod app {
                 self.open_props(n);
             }
             self.show_props(ctx, &mut action);
-            if filter_changed {
+            if filter_changed || scope_changed {
                 self.dirty = true;
             }
             if do_reload {
@@ -1071,6 +1286,28 @@ mod app {
             }
             if do_admin {
                 App::relaunch_admin();
+            }
+            if let Some((n, Action::SetStart(StartKind::Disabled))) = &action {
+                let n = n.clone();
+                action = None;
+                if !self.ask_disable(&n, false, false) {
+                    action = Some((n, Action::SetStart(StartKind::Disabled)));
+                }
+            }
+            if self.confirm.as_ref().map_or(false, |c| !c.from_props) {
+                if let Some(mut c) = self.confirm.take() {
+                    match confirm_dialog(ctx, &mut c) {
+                        Some(true) => {
+                            if c.dont_ask && !c.critical {
+                                self.settings.confirm_disable = false;
+                                self.settings.save();
+                            }
+                            action = Some((c.name.clone(), Action::SetStart(StartKind::Disabled)));
+                        }
+                        Some(false) => {}
+                        None => self.confirm = Some(c),
+                    }
+                }
             }
             if let Some((n, a)) = action {
                 self.run(n, a);
@@ -1084,12 +1321,12 @@ fn main() -> eframe::Result {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1150.0, 680.0])
         .with_min_inner_size([780.0, 420.0])
-        .with_title("Services");
+        .with_title("HyperServices");
     if let Some(i) = app::app_icon() {
         viewport = viewport.with_icon(i);
     }
     let opts = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("Services", opts, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
+    eframe::run_native("HyperServices", opts, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
 }
 
 #[cfg(not(windows))]

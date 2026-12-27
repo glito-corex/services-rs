@@ -30,6 +30,8 @@ pub struct ServiceInfo {
     pub key: String,
     /// Le fichier qui fait tourner le service (exe, ou DLL pour les services svchost) existe sur le disque.
     pub exists: bool,
+    /// Service du système Windows (fichier dans C:\\Windows, hors pilotes tiers) et non d'un éditeur tiers.
+    pub system: bool,
 }
 
 impl ServiceInfo {
@@ -302,7 +304,9 @@ fn build(scm: Option<&Sc>, r: &Raw) -> ServiceInfo {
         if let Ok(h) = open_service(scm, &r.name, SERVICE_QUERY_CONFIG) {
             unsafe { fill_config(&h, &mut info) };
             if !info.path.is_empty() {
-                info.exists = binary_exists(&info.name, &info.path);
+                let target = target_path(&info.name, &info.path);
+                info.exists = target.is_empty() || std::path::Path::new(&target).exists();
+                info.system = is_windows_file(&target);
             }
         }
     }
@@ -956,7 +960,7 @@ pub fn signature(name: &str, cmd: &str) -> Result<Vec<(String, String)>, String>
     if exe.is_empty() {
         return Err("Fichier exécutable introuvable.".into());
     }
-    let file = std::env::temp_dir().join(format!("services-rs-sig-{}.ps1", std::process::id()));
+    let file = std::env::temp_dir().join(format!("hyperservices-sig-{}.ps1", std::process::id()));
     let mut data = vec![0xEF, 0xBB, 0xBF];
     data.extend_from_slice(SIG_SCRIPT.as_bytes());
     std::fs::write(&file, data).map_err(|e| format!("Écriture impossible : {e}"))?;
@@ -1133,8 +1137,36 @@ fn reg_service_dll(name: &str) -> Option<String> {
     None
 }
 
-fn binary_exists(name: &str, cmd: &str) -> bool {
+/// Fichier qui fait réellement tourner le service (DLL pour svchost, sinon l'exécutable), variables d'environnement résolues.
+fn target_path(name: &str, cmd: &str) -> String {
     let target = reg_service_dll(name).unwrap_or_else(|| exe_of(cmd));
-    let t = expand_env(target.trim());
-    t.is_empty() || std::path::Path::new(&t).exists()
+    expand_env(target.trim())
+}
+
+/// Heuristique « service Windows » : le fichier est dans le dossier Windows (hors DriverStore, où vivent
+/// les services des pilotes tiers) ou dans un dossier Program Files propre à Windows (Defender…).
+fn is_windows_file(path: &str) -> bool {
+    let t = path.replace('/', "\\").to_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    let root = expand_env("%SystemRoot%").to_lowercase();
+    let root = format!("{}\\", root.trim_end_matches('\\'));
+    if t.starts_with(&root) {
+        return !(t.contains("\\driverstore\\") || t.contains("\\temp\\"));
+    }
+    if t.contains("\\program files") {
+        return [
+            "\\windows defender\\",
+            "\\windows defender advanced threat protection\\",
+            "\\windows security\\",
+            "\\windows media player\\",
+            "\\windows nt\\",
+            "\\windowspowershell\\",
+            "\\microsoft update health tools\\",
+        ]
+        .iter()
+        .any(|d| t.contains(d));
+    }
+    false
 }

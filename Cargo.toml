@@ -1,8 +1,8 @@
 [package]
-name = "services-rs"
+name = "hyperservices"
 version = "0.1.0"
 edition = "2021"
-description = "Gestionnaire de services Windows (clone de services.msc) en Rust"
+description = "HyperServices : gestionnaire de services Windows rapide, écrit en Rust"
 
 [dependencies]
 eframe = "0.29"
