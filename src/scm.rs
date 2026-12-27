@@ -311,12 +311,14 @@ fn build(scm: Option<&Sc>, r: &Raw) -> ServiceInfo {
             }
         }
     }
+    localize(&r.name, &mut info.display, &mut info.description);
     info.display_lc = info.display.to_lowercase();
     info.key = format!("{} {} {}", info.display_lc, info.name.to_lowercase(), info.description.to_lowercase());
     info
 }
 
 fn fill_chunk(chunk: &[Raw]) -> Vec<ServiceInfo> {
+    apply_thread_ui_language();
     let scm = open_scm(SC_MANAGER_CONNECT).ok();
     chunk.iter().map(|r| build(scm.as_ref(), r)).collect()
 }
@@ -551,6 +553,7 @@ unsafe fn multisz(mut p: *const u16) -> Vec<String> {
 }
 
 pub fn load_props(name: &str) -> Result<Props, String> {
+    apply_thread_ui_language();
     let h = open_for(name, SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS)?;
     let mut p = Props { name: name.to_string(), ..Default::default() };
     unsafe {
@@ -583,6 +586,7 @@ pub fn load_props(name: &str) -> Result<Props, String> {
             let d = &*(b.as_ptr() as *const SERVICE_DESCRIPTIONW);
             p.description = resolve_indirect(&wstr(d.lpDescription));
         }
+        localize(name, &mut p.display, &mut p.description);
         let mut delayed = false;
         if let Some(b) = query2(&h, SERVICE_CONFIG_DELAYED_AUTO_START_INFO) {
             let d = &*(b.as_ptr() as *const SERVICE_DELAYED_AUTO_START_INFO);
@@ -1071,6 +1075,57 @@ pub fn dependents_tree(name: &str) -> Vec<DepNode> {
 }
 
 
+// ───────────────────────── langue des noms et descriptions ─────────────────────────
+
+static UI_TAG: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+
+/// Langue (étiquette Windows, ex. "en-US") dans laquelle résoudre les textes des services quand Windows les fournit.
+pub fn set_ui_language(tag: &str) {
+    if let Ok(mut g) = UI_TAG.write() {
+        *g = tag.to_string();
+    }
+}
+
+/// Applique la langue choisie au thread courant (puis les langues de l'utilisateur en repli).
+fn apply_thread_ui_language() {
+    use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, SetThreadPreferredUILanguages};
+    let tag = UI_TAG.read().map(|g| g.clone()).unwrap_or_default();
+    if tag.is_empty() {
+        return;
+    }
+    let mut buf: Vec<u16> = tag.encode_utf16().collect();
+    buf.push(0);
+    // Langues d'interface de l'utilisateur, en repli si la langue choisie n'existe pas pour une ressource.
+    let (mut n, mut len) = (0u32, 0u32);
+    unsafe { GetUserPreferredUILanguages(0x8, &mut n, null_mut(), &mut len) };
+    let mut fallback = vec![0u16; len as usize];
+    if len > 0 && unsafe { GetUserPreferredUILanguages(0x8, &mut n, fallback.as_mut_ptr(), &mut len) } != 0 {
+        buf.extend(fallback);
+    } else {
+        buf.push(0);
+    }
+    let mut count = 0u32;
+    unsafe { SetThreadPreferredUILanguages(0x8, buf.as_ptr(), &mut count) };
+}
+
+/// Nom et description affichés : ressource Windows dans la langue choisie si elle existe, puis fichier de traduction.
+fn localize(name: &str, display: &mut String, description: &mut String) {
+    if let Some(raw) = reg_value(&format!("SYSTEM\\CurrentControlSet\\Services\\{name}"), "DisplayName") {
+        if raw.starts_with('@') {
+            let r = resolve_indirect(&raw);
+            if !r.is_empty() {
+                *display = r;
+            }
+        }
+    }
+    if let Some(t) = crate::i18n::service_text(name, "display") {
+        *display = t.to_string();
+    }
+    if let Some(t) = crate::i18n::service_text(name, "description") {
+        *description = t.to_string();
+    }
+}
+
 // ───────────────────────── existence du fichier du service ─────────────────────────
 
 fn expand_env(s: &str) -> String {
@@ -1089,7 +1144,7 @@ fn expand_env(s: &str) -> String {
 }
 
 /// "CaptureService_1e1aff" -> "CaptureService" (services utilisateur : la config est sur le modèle).
-fn template_name(name: &str) -> Option<String> {
+pub fn template_name(name: &str) -> Option<String> {
     let (head, tail) = name.rsplit_once('_')?;
     if (4..=8).contains(&tail.len()) && tail.chars().all(|c| c.is_ascii_hexdigit()) {
         Some(head.to_string())
@@ -1098,43 +1153,49 @@ fn template_name(name: &str) -> Option<String> {
     }
 }
 
+/// Valeur texte (REG_SZ / REG_EXPAND_SZ, variables d'environnement développées) de HKLM\<subkey>.
+fn reg_value(subkey: &str, value: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::*;
+    let key = wide(subkey);
+    let val = wide(value);
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+    let mut size = 0u32;
+    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), val.as_ptr(), flags, null_mut(), null_mut(), &mut size) };
+    if r != 0 || size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; size as usize / 2 + 2];
+    let mut size2 = (buf.len() * 2) as u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            val.as_ptr(),
+            flags,
+            null_mut(),
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            &mut size2,
+        )
+    };
+    if r != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let out = String::from_utf16_lossy(&buf[..end]);
+    if out.trim().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 /// DLL déclarée par un service hébergé par svchost (Parameters\ServiceDll).
 fn reg_service_dll(name: &str) -> Option<String> {
-    use windows_sys::Win32::System::Registry::*;
     let mut names = vec![name.to_string()];
     names.extend(template_name(name));
-    for n in names {
-        let key = wide(&format!("SYSTEM\\CurrentControlSet\\Services\\{n}\\Parameters"));
-        let val = wide("ServiceDll");
-        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
-        let mut size = 0u32;
-        let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), val.as_ptr(), flags, null_mut(), null_mut(), &mut size) };
-        if r != 0 || size == 0 {
-            continue;
-        }
-        let mut buf = vec![0u16; size as usize / 2 + 2];
-        let mut size2 = (buf.len() * 2) as u32;
-        let r = unsafe {
-            RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                key.as_ptr(),
-                val.as_ptr(),
-                flags,
-                null_mut(),
-                buf.as_mut_ptr() as *mut core::ffi::c_void,
-                &mut size2,
-            )
-        };
-        if r != 0 {
-            continue;
-        }
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let out = String::from_utf16_lossy(&buf[..end]);
-        if !out.trim().is_empty() {
-            return Some(out);
-        }
-    }
-    None
+    names
+        .iter()
+        .find_map(|n| reg_value(&format!("SYSTEM\\CurrentControlSet\\Services\\{n}\\Parameters"), "ServiceDll"))
 }
 
 /// Fichier qui fait réellement tourner le service (DLL pour svchost, sinon l'exécutable), variables d'environnement résolues.

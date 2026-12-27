@@ -272,6 +272,7 @@ mod app {
         pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
             let settings = Settings::load();
             i18n::init(settings.language.as_deref());
+            scm::set_ui_language(&i18n::windows_tag());
             // Texte non sélectionnable : un clic sur un libellé sélectionne la ligne du service.
             cc.egui_ctx.style_mut(|s| s.interaction.selectable_labels = false);
             let (tx, rx) = channel();
@@ -937,6 +938,37 @@ mod app {
             self.dirty = false;
         }
 
+        /// Écrit `services.<langue>.json` (format plat) : noms et descriptions actuels, à faire traduire puis à
+        /// déposer dans le dossier `locales/` à côté de l'exe sous le nom `services.<code de la langue cible>.json`.
+        fn export_service_texts(&mut self) {
+            let code = i18n::current_code();
+            let Some(path) = rfd::FileDialog::new()
+                .add_filter("JSON", &["json"])
+                .set_file_name(format!("services.{code}.json"))
+                .save_file()
+            else {
+                return;
+            };
+            let mut map = serde_json::Map::new();
+            map.insert("_language_code".into(), code.into());
+            let name = i18n::languages().iter().find(|(c, _)| *c == code).map_or(code, |(_, n)| *n);
+            map.insert("_language_name".into(), name.into());
+            for s in &self.services {
+                let n = s.name.to_lowercase();
+                if !s.display.is_empty() {
+                    map.insert(format!("{n}.display"), s.display.clone().into());
+                }
+                if !s.description.is_empty() {
+                    map.insert(format!("{n}.description"), s.description.clone().into());
+                }
+            }
+            let json = serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_default();
+            self.status = match std::fs::write(&path, json) {
+                Ok(()) => trf("status.texts_exported", &[("path", &path.display().to_string())]),
+                Err(e) => trf("status.export_failed", &[("error", &e.to_string())]),
+            };
+        }
+
         fn export_csv(&mut self) {
             let Some(path) = rfd::FileDialog::new()
                 .add_filter("CSV", &["csv"])
@@ -1111,6 +1143,7 @@ mod app {
             let mut filter_changed = false;
             let mut scope_changed = false;
             let mut lang_pick: Option<String> = None;
+            let mut do_export_texts = false;
 
             let sel: Option<ServiceInfo> = self
                 .selected
@@ -1157,6 +1190,9 @@ mod app {
                                 if ui.radio(i18n::current_code() == code, name).clicked() {
                                     lang_pick = Some(code.to_string());
                                 }
+                            }
+                            if ui.button(tr("menu.export_texts")).clicked() {
+                                do_export_texts = true;
                             }
                             ui.separator();
                             if ui.checkbox(&mut settings.confirm_disable, tr("menu.confirm_disable")).changed() {
@@ -1339,6 +1375,7 @@ mod app {
             self.show_props(ctx, &mut action);
             if let Some(code) = lang_pick {
                 if i18n::set_language(&code) {
+                    scm::set_ui_language(&i18n::windows_tag());
                     self.settings.language = Some(code);
                     self.settings.save();
                     self.reload();
@@ -1352,6 +1389,9 @@ mod app {
             }
             if do_export {
                 self.export_csv();
+            }
+            if do_export_texts {
+                self.export_service_texts();
             }
             if do_admin {
                 App::relaunch_admin();

@@ -164,5 +164,7 @@
   "menu.more": "Plus d’options",
   "menu.language": "Langue",
   "menu.properties": "Propriétés",
-  "details.select": "Sélectionnez un élément pour obtenir une description."
+  "details.select": "Sélectionnez un élément pour obtenir une description.",
+  "menu.export_texts": "Exporter les textes des services (traduction)…",
+  "status.texts_exported": "Textes des services exportés : {path}"
 }

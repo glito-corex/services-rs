@@ -164,5 +164,7 @@
   "menu.more": "More options",
   "menu.language": "Language",
   "menu.properties": "Properties",
-  "details.select": "Select an item to view its description."
+  "details.select": "Select an item to view its description.",
+  "menu.export_texts": "Export service texts (for translation)…",
+  "status.texts_exported": "Service texts exported: {path}"
 }
