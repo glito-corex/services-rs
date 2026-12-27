@@ -87,11 +87,30 @@ mod app {
         .clone()
     }
 
-    fn load_copy_icon(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-        let img = image::load_from_memory(include_bytes!("../icon/copy.png")).ok()?.into_rgba8();
+    fn load_icon(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
+        let img = image::load_from_memory(bytes).ok()?.into_rgba8();
         let (w, h) = img.dimensions();
         let ci = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
-        Some(ctx.load_texture("copy_icon", ci, egui::TextureOptions::LINEAR))
+        Some(ctx.load_texture(name, ci, egui::TextureOptions::LINEAR))
+    }
+
+    /// Icônes de l'interface (dossier icon/), intégrées à l'exécutable.
+    struct Icons {
+        refresh: Option<egui::TextureHandle>,
+        export: Option<egui::TextureHandle>,
+        uac: Option<egui::TextureHandle>,
+        copy: Option<egui::TextureHandle>,
+    }
+
+    impl Icons {
+        fn load(ctx: &egui::Context) -> Self {
+            Icons {
+                refresh: load_icon(ctx, "refresh", include_bytes!("../icon/actualise.png")),
+                export: load_icon(ctx, "export", include_bytes!("../icon/export.png")),
+                uac: load_icon(ctx, "uac", include_bytes!("../icon/uac.png")),
+                copy: load_icon(ctx, "copy", include_bytes!("../icon/copy.png")),
+            }
+        }
     }
 
     pub struct App {
@@ -106,13 +125,13 @@ mod app {
         busy: bool,
         loading: bool,
         props: Option<PropsDialog>,
-        copy_tex: Option<egui::TextureHandle>,
+        icons: Icons,
         tx: Sender<Msg>,
         rx: Receiver<Msg>,
         ctx: egui::Context,
     }
 
-    const HEADERS: [&str; 5] = ["Nom", "Description", "État", "Type de démarrage", "Ouvrir une session en tant que"];
+    const HEADERS: [&str; 6] = ["Nom", "Description", "État", "Type de démarrage", "Ouvrir une session en tant que", "Fichier"];
 
     impl App {
         pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -131,7 +150,7 @@ mod app {
                 busy: false,
                 loading: false,
                 props: None,
-                copy_tex: None,
+                icons: Icons::load(&cc.egui_ctx),
                 tx: tx.clone(),
                 rx,
                 ctx: cc.egui_ctx.clone(),
@@ -252,10 +271,7 @@ mod app {
                 .map(|s| (s.name.to_lowercase(), (s.display.clone(), s.state)))
                 .collect();
             let busy = self.busy;
-            if self.copy_tex.is_none() {
-                self.copy_tex = load_copy_icon(ctx);
-            }
-            let copy_tex = self.copy_tex.clone();
+            let copy_tex = self.icons.copy.clone();
             let mut did_copy = false;
             let copied_recent = dlg.copied_at.map_or(false, |t| t.elapsed().as_secs_f32() < 1.5);
 
@@ -269,8 +285,9 @@ mod app {
 
             let mut builder = egui::ViewportBuilder::default()
                 .with_title(title)
-                .with_inner_size([540.0, 560.0])
-                .with_min_inner_size([480.0, 380.0]);
+                .with_inner_size([620.0, 600.0])
+                .with_min_inner_size([600.0, 480.0])
+                .with_max_inner_size([820.0, 840.0]);
             if let Some(i) = app_icon() {
                 builder = builder.with_icon(i);
             }
@@ -301,6 +318,7 @@ mod app {
                     ui.add_space(4.0);
                 });
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.style_mut().interaction.selectable_labels = true;
                     ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
                     ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
                     if dlg.tab == 4 && dlg.loaded && dlg.sig.is_none() && !dlg.sig_loading {
@@ -496,9 +514,12 @@ mod app {
                                                         ui.add(egui::Label::new(egui::RichText::new(v).monospace().size(12.5)).wrap());
                                                         let clicked = match &copy_tex {
                                                             Some(t) => ui
-                                                                .add(egui::ImageButton::new(
-                                                                    egui::Image::new(t).fit_to_exact_size(egui::vec2(16.0, 16.0)),
-                                                                ))
+                                                                .add(
+                                                                    egui::ImageButton::new(
+                                                                        egui::Image::new(t).fit_to_exact_size(egui::vec2(18.0, 18.0)),
+                                                                    )
+                                                                    .frame(false),
+                                                                )
                                                                 .on_hover_text("Copier l’empreinte")
                                                                 .clicked(),
                                                             None => ui.small_button("Copier").clicked(),
@@ -612,7 +633,7 @@ mod app {
                         self.loading = false;
                         match r {
                             Ok(v) => {
-                                self.status = format!("{} services", v.len());
+                                self.status = String::new();
                                 self.services = v;
                                 self.dirty = true;
                             }
@@ -718,6 +739,7 @@ mod app {
                     2 => scm::state_label(x.state).cmp(scm::state_label(y.state)),
                     3 => x.start_label().cmp(y.start_label()),
                     4 => x.account.to_lowercase().cmp(&y.account.to_lowercase()),
+                    5 => x.exists.cmp(&y.exists),
                     _ => x.display_lc.cmp(&y.display_lc),
                 };
                 if self.sort_asc { o } else { o.reverse() }
@@ -735,17 +757,18 @@ mod app {
                 return;
             };
             let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-            let mut out = String::from("\u{feff}Nom;Nom du service;Description;État;Type de démarrage;Compte;Chemin\r\n");
+            let mut out = String::from("\u{feff}Nom;Nom du service;Description;État;Type de démarrage;Compte;Fichier;Chemin\r\n");
             for &i in &self.view {
                 let s = &self.services[i];
                 out.push_str(&format!(
-                    "{};{};{};{};{};{};{}\r\n",
+                    "{};{};{};{};{};{};{};{}\r\n",
                     q(&s.display),
                     q(&s.name),
                     q(&s.description),
                     q(scm::state_label(s.state)),
                     q(s.start_label()),
                     q(&s.account),
+                    q(if s.exists { "Existe" } else { "Absent" }),
                     q(&s.path)
                 ));
             }
@@ -772,70 +795,12 @@ mod app {
         }
     }
 
-    #[derive(Clone, Copy)]
-    enum Icon {
-        Refresh,
-        Notebook,
-        Shield,
-    }
-
-    /// Bouton avec une icône dessinée en couleur (egui n'affiche pas les emoji en couleur).
-    fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str) -> egui::Response {
-        use egui::{pos2, vec2, Color32, Shape, Stroke};
-
-        let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 26.0), egui::Sense::click());
-        if ui.is_rect_visible(rect) {
-            let v = ui.style().interact(&resp);
-            ui.painter().rect(rect, 4.0, v.weak_bg_fill, v.bg_stroke);
-            let r = egui::Rect::from_center_size(rect.center(), vec2(18.0, 18.0));
-            let p = |x: f32, y: f32| pos2(r.min.x + x * r.width(), r.min.y + y * r.height());
-            let painter = ui.painter();
-            match icon {
-                Icon::Refresh => {
-                    let green = Color32::from_rgb(46, 160, 67);
-                    let c = r.center();
-                    let rad = r.width() * 0.38;
-                    let (a0, a1) = (-1.0f32, 4.4f32);
-                    let pts: Vec<_> = (0..=28)
-                        .map(|i| {
-                            let a = a0 + (a1 - a0) * i as f32 / 28.0;
-                            c + vec2(a.cos(), a.sin()) * rad
-                        })
-                        .collect();
-                    painter.add(Shape::line(pts, Stroke::new(2.4, green)));
-                    // pointe de flèche à la fin de l'arc
-                    let end = c + vec2(a1.cos(), a1.sin()) * rad;
-                    let t = vec2(-a1.sin(), a1.cos());
-                    let n = vec2(a1.cos(), a1.sin());
-                    painter.add(Shape::convex_polygon(
-                        vec![end + t * 6.0, end + n * 4.5, end - n * 4.5],
-                        green,
-                        Stroke::NONE,
-                    ));
-                }
-                Icon::Notebook => {
-                    let body = egui::Rect::from_min_max(p(0.22, 0.04), p(0.88, 0.96));
-                    painter.rect_filled(body, 2.0, Color32::from_rgb(52, 120, 220));
-                    for y in [0.28, 0.5, 0.72] {
-                        painter.line_segment([p(0.42, y), p(0.74, y)], Stroke::new(1.4, Color32::WHITE));
-                    }
-                    for y in [0.16, 0.38, 0.62, 0.84] {
-                        painter.circle(p(0.22, y), 2.2, Color32::from_rgb(250, 200, 60), Stroke::new(1.0, Color32::from_gray(90)));
-                    }
-                }
-                Icon::Shield => {
-                    // Bouclier UAC : quatre quartiers bleu / jaune.
-                    let blue = Color32::from_rgb(0, 120, 215);
-                    let yellow = Color32::from_rgb(255, 185, 0);
-                    let gap = Stroke::new(1.0, ui.visuals().panel_fill);
-                    let quad = |pts: Vec<egui::Pos2>, col: Color32| Shape::convex_polygon(pts, col, gap);
-                    painter.add(quad(vec![p(0.08, 0.12), p(0.5, 0.0), p(0.5, 0.5), p(0.08, 0.5)], blue));
-                    painter.add(quad(vec![p(0.5, 0.0), p(0.92, 0.12), p(0.92, 0.5), p(0.5, 0.5)], yellow));
-                    painter.add(quad(vec![p(0.08, 0.5), p(0.5, 0.5), p(0.5, 1.0)], yellow));
-                    painter.add(quad(vec![p(0.5, 0.5), p(0.92, 0.5), p(0.5, 1.0)], blue));
-                }
-            }
-        }
+    /// Bouton d'icône (PNG) ; texte de secours si l'image n'a pas pu être chargée.
+    fn icon_button(ui: &mut egui::Ui, tex: Option<&egui::TextureHandle>, fallback: &str, tip: &str) -> egui::Response {
+        let resp = match tex {
+            Some(t) => ui.add(egui::ImageButton::new(egui::Image::new(t).fit_to_exact_size(egui::vec2(20.0, 20.0)))),
+            None => ui.button(fallback),
+        };
         resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
@@ -857,6 +822,7 @@ mod app {
 
     /// Arbre graphique de dépendances : pastille de couleur selon l'état, branches repliables.
     fn draw_tree(ui: &mut egui::Ui, nodes: &[scm::DepNode], info: &HashMap<String, (String, u32)>, path: &str) {
+        ui.style_mut().interaction.selectable_labels = false;
         for (i, n) in nodes.iter().enumerate() {
             let known = info.get(&n.name.to_lowercase());
             let (label, color) = if n.is_group {
@@ -917,13 +883,13 @@ mod app {
 
             egui::TopBottomPanel::top("bar").show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if icon_button(ui, Icon::Refresh, "Actualiser").clicked() {
+                    if icon_button(ui, self.icons.refresh.as_ref(), "Actualiser", "Actualiser").clicked() {
                         do_reload = true;
                     }
-                    if icon_button(ui, Icon::Notebook, "Exporter la liste…").clicked() {
+                    if icon_button(ui, self.icons.export.as_ref(), "Exporter", "Exporter la liste…").clicked() {
                         do_export = true;
                     }
-                    if icon_button(ui, Icon::Shield, "Relancer en administrateur").clicked() {
+                    if icon_button(ui, self.icons.uac.as_ref(), "Admin", "Relancer en administrateur").clicked() {
                         do_admin = true;
                     }
                     ui.separator();
@@ -942,11 +908,22 @@ mod app {
                     if self.busy || self.loading {
                         ui.spinner();
                     }
-                    ui.label(format!("{}   |   {} affichés", self.status, self.view.len()));
+                    let count = if self.view.len() == self.services.len() {
+                        format!("{} (affichés)", self.view.len())
+                    } else {
+                        format!("{} (affichés) sur {}", self.view.len(), self.services.len())
+                    };
+                    if self.status.is_empty() {
+                        ui.label(count);
+                    } else {
+                        ui.label(format!("{}   |   {}", self.status, count));
+                    }
                 });
             });
 
             egui::TopBottomPanel::bottom("details").resizable(false).show(ctx, |ui| {
+                // Ici on peut sélectionner le texte (glisser, puis Ctrl+C) : rien d'autre à cliquer.
+                ui.style_mut().interaction.selectable_labels = true;
                 ui.add_space(4.0);
                 match &sel {
                     None => {
@@ -994,6 +971,7 @@ mod app {
                     .column(Column::initial(300.0).clip(true))
                     .column(Column::initial(150.0).clip(true))
                     .column(Column::initial(230.0).clip(true))
+                    .column(Column::initial(240.0).clip(true))
                     .column(Column::remainder().clip(true))
                     .header(24.0, |mut h| {
                         for (i, t) in HEADERS.iter().enumerate() {
@@ -1027,6 +1005,13 @@ mod app {
                             });
                             row.col(|ui| {
                                 ui.label(&s.account);
+                            });
+                            row.col(|ui| {
+                                if s.exists {
+                                    ui.label(egui::RichText::new("Existe").color(egui::Color32::from_rgb(46, 170, 80)));
+                                } else {
+                                    ui.label(egui::RichText::new("Absent").color(egui::Color32::from_rgb(220, 70, 70)));
+                                }
                             });
                             let resp = row.response();
                             if resp.clicked() || resp.secondary_clicked() {
@@ -1098,6 +1083,7 @@ mod app {
 fn main() -> eframe::Result {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1150.0, 680.0])
+        .with_min_inner_size([780.0, 420.0])
         .with_title("Services");
     if let Some(i) = app::app_icon() {
         viewport = viewport.with_icon(i);

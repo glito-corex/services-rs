@@ -12,7 +12,6 @@ pub const ST_RUNNING: u32 = 4;
 pub const ST_PAUSED: u32 = 7;
 pub const ACCEPT_STOP: u32 = 0x1;
 pub const ACCEPT_PAUSE: u32 = 0x2;
-pub const START_DISABLED: u32 = 4;
 
 #[derive(Clone, Debug, Default)]
 pub struct ServiceInfo {
@@ -29,6 +28,8 @@ pub struct ServiceInfo {
     /// Versions minuscules pour tri / recherche rapides (sans allocation à chaque frame).
     pub display_lc: String,
     pub key: String,
+    /// Le fichier qui fait tourner le service (exe, ou DLL pour les services svchost) existe sur le disque.
+    pub exists: bool,
 }
 
 impl ServiceInfo {
@@ -294,11 +295,15 @@ fn build(scm: Option<&Sc>, r: &Raw) -> ServiceInfo {
         state: r.state,
         controls: r.controls,
         start_type: 3,
+        exists: true,
         ..Default::default()
     };
     if let Some(scm) = scm {
         if let Ok(h) = open_service(scm, &r.name, SERVICE_QUERY_CONFIG) {
             unsafe { fill_config(&h, &mut info) };
+            if !info.path.is_empty() {
+                info.exists = binary_exists(&info.name, &info.path);
+            }
         }
     }
     info.display_lc = info.display.to_lowercase();
@@ -787,6 +792,107 @@ const SIG_SCRIPT: &str = r##"$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $exe = [Environment]::ExpandEnvironmentVariables($env:SVC_EXE)
 $name = $env:SVC_NAME
+
+function Read-Tlv($d, [ref]$p) {
+  $tag = $d[$p.Value]; $p.Value++
+  $l = [int]$d[$p.Value]; $p.Value++
+  if ($l -ge 0x80) {
+    $n = $l -band 0x7F; $l = 0
+    for ($i = 0; $i -lt $n; $i++) { $l = ($l -shl 8) -bor [int]$d[$p.Value]; $p.Value++ }
+  }
+  [pscustomobject]@{ Tag = $tag; Start = $p.Value; Len = $l }
+}
+
+# Date réelle de l'horodatage (contre-signature classique ou RFC 3161).
+function Get-TsFromCms($cms) {
+  foreach ($si in $cms.SignerInfos) {
+    foreach ($cs in $si.CounterSignerInfos) {
+      foreach ($a in $cs.SignedAttributes) {
+        if ($a.Oid.Value -eq '1.2.840.113549.1.9.5') {
+          $t = New-Object System.Security.Cryptography.Pkcs.Pkcs9SigningTime -ArgumentList @(,$a.Values[0].RawData)
+          return $t.SigningTime
+        }
+      }
+    }
+    foreach ($ua in $si.UnsignedAttributes) {
+      if ($ua.Oid.Value -eq '1.3.6.1.4.1.311.3.3.1') {
+        $ts = New-Object System.Security.Cryptography.Pkcs.SignedCms
+        $ts.Decode($ua.Values[0].RawData)
+        $d = $ts.ContentInfo.Content
+        $pos = 0
+        $null = Read-Tlv $d ([ref]$pos)
+        for ($i = 0; $i -lt 4; $i++) { $c = Read-Tlv $d ([ref]$pos); $pos = $c.Start + $c.Len }
+        $g = Read-Tlv $d ([ref]$pos)
+        if ($g.Tag -eq 0x18) {
+          $str = [Text.Encoding]::ASCII.GetString($d, $g.Start, $g.Len)
+          $st = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
+          $dt = [datetime]::ParseExact($str.Substring(0, 14), 'yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture, $st)
+          return $dt.ToLocalTime()
+        }
+      }
+    }
+  }
+  return $null
+}
+
+function Get-EmbeddedCms($p) {
+  $b = [IO.File]::ReadAllBytes($p)
+  if ($b.Length -lt 512 -or $b[0] -ne 0x4D -or $b[1] -ne 0x5A) { return $null }
+  $pe = [BitConverter]::ToInt32($b, 0x3C)
+  $magic = [BitConverter]::ToUInt16($b, $pe + 24)
+  $dd = $pe + 24 + $(if ($magic -eq 0x20B) { 112 } else { 96 })
+  $off = [int][BitConverter]::ToUInt32($b, $dd + 32)
+  $len = [BitConverter]::ToUInt32($b, $dd + 36)
+  if ($off -eq 0 -or $len -lt 8) { return $null }
+  $wl = [int][BitConverter]::ToUInt32($b, $off)
+  $der = New-Object byte[] ($wl - 8)
+  [Array]::Copy($b, $off + 8, $der, 0, $wl - 8)
+  $cms = New-Object System.Security.Cryptography.Pkcs.SignedCms
+  $cms.Decode($der)
+  return $cms
+}
+
+$catSrc = @'
+using System;
+using System.Runtime.InteropServices;
+public static class CatFinder {
+  [DllImport("wintrust.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool CryptCATAdminAcquireContext2(out IntPtr h, IntPtr sub, string alg, IntPtr pol, uint flags);
+  [DllImport("wintrust.dll", SetLastError=true)] static extern bool CryptCATAdminCalcHashFromFileHandle2(IntPtr adm, IntPtr file, ref uint cb, byte[] hash, uint flags);
+  [DllImport("wintrust.dll", SetLastError=true)] static extern IntPtr CryptCATAdminEnumCatalogFromHash(IntPtr adm, byte[] hash, uint cb, uint flags, ref IntPtr prev);
+  [DllImport("wintrust.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool CryptCATCatalogInfoFromContext(IntPtr cat, ref CATALOG_INFO info, uint flags);
+  [DllImport("wintrust.dll")] static extern bool CryptCATAdminReleaseCatalogContext(IntPtr adm, IntPtr cat, uint flags);
+  [DllImport("wintrust.dll")] static extern bool CryptCATAdminReleaseContext(IntPtr adm, uint flags);
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+  struct CATALOG_INFO { public uint cbStruct; [MarshalAs(UnmanagedType.ByValTStr, SizeConst=260)] public string file; }
+  public static string Find(string path) {
+    foreach (string alg in new string[] { "SHA256", null }) {
+      IntPtr adm;
+      if (!CryptCATAdminAcquireContext2(out adm, IntPtr.Zero, alg, IntPtr.Zero, 0)) continue;
+      try {
+        using (var fs = new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete)) {
+          IntPtr fh = fs.SafeFileHandle.DangerousGetHandle();
+          uint n = 0;
+          CryptCATAdminCalcHashFromFileHandle2(adm, fh, ref n, null, 0);
+          if (n == 0) continue;
+          byte[] h = new byte[n];
+          if (!CryptCATAdminCalcHashFromFileHandle2(adm, fh, ref n, h, 0)) continue;
+          IntPtr prev = IntPtr.Zero;
+          IntPtr ci = CryptCATAdminEnumCatalogFromHash(adm, h, n, 0, ref prev);
+          if (ci == IntPtr.Zero) continue;
+          CATALOG_INFO info = new CATALOG_INFO();
+          info.cbStruct = (uint)Marshal.SizeOf(typeof(CATALOG_INFO));
+          string res = null;
+          if (CryptCATCatalogInfoFromContext(ci, ref info, 0)) res = info.file;
+          CryptCATAdminReleaseCatalogContext(adm, ci, 0);
+          if (res != null) return res;
+        }
+      } finally { CryptCATAdminReleaseContext(adm, 0); }
+    }
+    return null;
+  }
+}
+'@
+
 # Services hébergés par svchost : le vrai code est dans la DLL déclarée dans Parameters\ServiceDll.
 $dll = $null
 foreach ($n in @($name, ($name -replace '_[0-9A-Fa-f]{4,8}$', ''))) {
@@ -822,8 +928,25 @@ if ($c) {
   "Certificat valide jusqu’au`t$($c.NotAfter.ToString('dd/MM/yyyy HH:mm'))"
   "Empreinte`t$($c.Thumbprint)"
 }
+$tsDate = $null
+try {
+  Add-Type -AssemblyName System.Security
+  if ($ty -eq 'Authenticode') {
+    $cms = Get-EmbeddedCms $p
+    if ($cms) { $tsDate = Get-TsFromCms $cms }
+  } elseif ($ty -eq 'Catalog') {
+    Add-Type -TypeDefinition $catSrc
+    $cat = [CatFinder]::Find($p)
+    if ($cat) {
+      $cms = New-Object System.Security.Cryptography.Pkcs.SignedCms
+      $cms.Decode([IO.File]::ReadAllBytes($cat))
+      $tsDate = Get-TsFromCms $cms
+    }
+  }
+} catch {}
+if ($tsDate) { "Horodatage`t$($tsDate.ToString('dd/MM/yyyy HH:mm:ss'))" }
 $t = $s.TimeStamperCertificate
-if ($t) { "Horodatage`t$($t.GetNameInfo('SimpleName', $false))" }
+if ($t) { "Autorité d’horodatage`t$($t.GetNameInfo('SimpleName', $false))" }
 "##;
 
 /// Lit la signature Authenticode de l'exécutable du service (appelé uniquement à la demande).
@@ -941,4 +1064,77 @@ fn build_dependents(name: &str, depth: usize, path: &mut Vec<String>, budget: &m
 pub fn dependents_tree(name: &str) -> Vec<DepNode> {
     let mut budget = MAX_NODES;
     build_dependents(name, 0, &mut vec![name.to_lowercase()], &mut budget)
+}
+
+
+// ───────────────────────── existence du fichier du service ─────────────────────────
+
+fn expand_env(s: &str) -> String {
+    use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
+    let src = wide(s);
+    let n = unsafe { ExpandEnvironmentStringsW(src.as_ptr(), null_mut(), 0) };
+    if n == 0 {
+        return s.to_owned();
+    }
+    let mut buf = vec![0u16; n as usize];
+    let n2 = unsafe { ExpandEnvironmentStringsW(src.as_ptr(), buf.as_mut_ptr(), n) };
+    if n2 == 0 || n2 > n {
+        return s.to_owned();
+    }
+    String::from_utf16_lossy(&buf[..(n2 as usize).saturating_sub(1)])
+}
+
+/// "CaptureService_1e1aff" -> "CaptureService" (services utilisateur : la config est sur le modèle).
+fn template_name(name: &str) -> Option<String> {
+    let (head, tail) = name.rsplit_once('_')?;
+    if (4..=8).contains(&tail.len()) && tail.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(head.to_string())
+    } else {
+        None
+    }
+}
+
+/// DLL déclarée par un service hébergé par svchost (Parameters\ServiceDll).
+fn reg_service_dll(name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::*;
+    let mut names = vec![name.to_string()];
+    names.extend(template_name(name));
+    for n in names {
+        let key = wide(&format!("SYSTEM\\CurrentControlSet\\Services\\{n}\\Parameters"));
+        let val = wide("ServiceDll");
+        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+        let mut size = 0u32;
+        let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), val.as_ptr(), flags, null_mut(), null_mut(), &mut size) };
+        if r != 0 || size == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; size as usize / 2 + 2];
+        let mut size2 = (buf.len() * 2) as u32;
+        let r = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                val.as_ptr(),
+                flags,
+                null_mut(),
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                &mut size2,
+            )
+        };
+        if r != 0 {
+            continue;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let out = String::from_utf16_lossy(&buf[..end]);
+        if !out.trim().is_empty() {
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn binary_exists(name: &str, cmd: &str) -> bool {
+    let target = reg_service_dll(name).unwrap_or_else(|| exe_of(cmd));
+    let t = expand_env(target.trim());
+    t.is_empty() || std::path::Path::new(&t).exists()
 }
