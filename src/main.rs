@@ -1103,7 +1103,7 @@ mod app {
                         };
                         let r = match self.icons.more.as_ref() {
                             Some(t) => ui.menu_image_button(
-                                egui::ImageButton::new(egui::Image::new(t).fit_to_exact_size(egui::vec2(20.0, 20.0))),
+                                egui::Image::new(t).fit_to_exact_size(egui::vec2(20.0, 20.0)),
                                 menu,
                             ),
                             None => ui.menu_button("...", menu),
