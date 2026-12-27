@@ -19,6 +19,36 @@ mod app {
         Loaded(Result<Vec<ServiceInfo>, String>),
         States(Vec<(String, u32, u32)>),
         Done { label: String, res: Result<(), String> },
+        PropsLoaded(String, Result<(scm::Props, Vec<String>, Vec<String>), String>),
+        Applied { res: Result<(), String>, close: bool },
+        SigLoaded(String, Result<Vec<(String, String)>, String>),
+    }
+
+    /// Fenêtre « Propriétés de … » d'un service.
+    #[derive(Default)]
+    struct PropsDialog {
+        name: String,
+        orig: scm::Props,
+        cur: scm::Props,
+        loaded: bool,
+        applying: bool,
+        tab: usize,
+        password: String,
+        confirm: String,
+        args: String,
+        deps: Vec<String>,
+        dependents: Vec<String>,
+        error: String,
+        sig: Option<Result<Vec<(String, String)>, String>>,
+        sig_loading: bool,
+    }
+
+    fn full_state(state: u32) -> &'static str {
+        match state {
+            1 => "Arrêté",
+            4 => "En cours d’exécution",
+            _ => scm::state_label(state),
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -55,6 +85,7 @@ mod app {
         status: String,
         busy: bool,
         loading: bool,
+        props: Option<PropsDialog>,
         tx: Sender<Msg>,
         rx: Receiver<Msg>,
         ctx: egui::Context,
@@ -78,6 +109,7 @@ mod app {
                 status: String::new(),
                 busy: false,
                 loading: false,
+                props: None,
                 tx: tx.clone(),
                 rx,
                 ctx: cc.egui_ctx.clone(),
@@ -133,6 +165,358 @@ mod app {
             });
         }
 
+        fn open_props(&mut self, name: String) {
+            self.props = Some(PropsDialog {
+                name: name.clone(),
+                cur: scm::Props { name: name.clone(), ..Default::default() },
+                ..Default::default()
+            });
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let r = scm::load_props(&name).map(|p| (p, scm::dependencies(&name), scm::dependents(&name)));
+                let _ = tx.send(Msg::PropsLoaded(name, r));
+                ctx.request_repaint();
+            });
+        }
+
+        fn apply_props(&mut self, close: bool) {
+            let Some(d) = self.props.as_mut() else { return };
+            if !d.cur.local_system {
+                if d.cur.account.trim().is_empty() {
+                    d.error = "Indiquez le nom du compte.".into();
+                    return;
+                }
+                if d.password != d.confirm {
+                    d.error = "Les mots de passe ne correspondent pas.".into();
+                    return;
+                }
+            }
+            d.error.clear();
+            d.applying = true;
+            let (old, new, pw) = (d.orig.clone(), d.cur.clone(), d.password.clone());
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let res = scm::apply(&old, &new, &pw);
+                let _ = tx.send(Msg::Applied { res, close });
+                ctx.request_repaint();
+            });
+        }
+
+        fn start_with_args(&mut self, name: String, args: Vec<String>) {
+            if self.busy {
+                return;
+            }
+            self.busy = true;
+            self.status = format!("Démarrage de « {name} »…");
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let res = scm::start_args(&name, &args);
+                let _ = tx.send(Msg::Done { label: format!("Démarrage de « {name} »"), res });
+                ctx.request_repaint();
+            });
+        }
+
+        fn show_props(&mut self, ctx: &egui::Context, action: &mut Option<(String, Action)>) {
+            use egui::{Align, Align2, Color32, Layout};
+            let Some(mut dlg) = self.props.take() else { return };
+
+            let svc = self.services.iter().find(|s| s.name == dlg.name).cloned();
+            let disp = |n: &String| {
+                self.services
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(n))
+                    .map(|s| s.display.clone())
+                    .unwrap_or_else(|| n.clone())
+            };
+            let deps: Vec<String> = dlg.deps.iter().map(disp).collect();
+            let dependents: Vec<String> = dlg.dependents.iter().map(disp).collect();
+            let busy = self.busy;
+
+            let mut close = false;
+            let mut apply: Option<bool> = None;
+            let mut start_args = false;
+            let mut want_sig = false;
+
+            let shown = if dlg.cur.display.is_empty() { dlg.name.clone() } else { dlg.cur.display.clone() };
+            let title = format!("Propriétés de {shown} (Ordinateur local)");
+
+            egui::Window::new(title)
+                .id(egui::Id::new("props_window"))
+                .collapsible(false)
+                .resizable(false)
+                .pivot(Align2::CENTER_CENTER)
+                .default_pos(ctx.screen_rect().center())
+                .default_width(500.0)
+                .show(ctx, |ui| {
+                    ui.set_width(500.0);
+                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                    ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+                    if dlg.tab == 4 && dlg.loaded && dlg.sig.is_none() && !dlg.sig_loading {
+                        want_sig = true;
+                    }
+                    ui.horizontal(|ui| {
+                        for (i, t) in ["Général", "Connexion", "Récupération", "Dépendances", "Signatures numériques"].iter().enumerate() {
+                            ui.selectable_value(&mut dlg.tab, i, *t);
+                        }
+                    });
+                    ui.separator();
+
+                    if !dlg.loaded {
+                        if dlg.error.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Chargement…");
+                            });
+                        }
+                    } else {
+                        ui.set_min_height(400.0);
+                        match dlg.tab {
+                            0 => {
+                                egui::Grid::new("g_general").num_columns(2).spacing([20.0, 16.0]).show(ui, |ui| {
+                                    ui.label("Nom du service :");
+                                    ui.label(&dlg.cur.name);
+                                    ui.end_row();
+                                    ui.label("Nom complet :");
+                                    ui.label(&dlg.cur.display);
+                                    ui.end_row();
+                                    ui.label("Description :");
+                                    egui::ScrollArea::vertical().id_salt("desc").max_height(96.0).show(ui, |ui| {
+                                        ui.add(egui::Label::new(&dlg.cur.description).wrap());
+                                    });
+                                    ui.end_row();
+                                });
+                                ui.add_space(10.0);
+                                ui.label("Chemin d’accès des fichiers exécutables :");
+                                ui.add(egui::Label::new(egui::RichText::new(&dlg.cur.path).size(13.0)).wrap());
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Type de démarrage :");
+                                    egui::ComboBox::from_id_salt("p_start")
+                                        .width(240.0)
+                                        .selected_text(dlg.cur.start_kind.label())
+                                        .show_ui(ui, |ui| {
+                                            for k in [StartKind::Auto, StartKind::AutoDelayed, StartKind::Manual, StartKind::Disabled] {
+                                                ui.selectable_value(&mut dlg.cur.start_kind, k, k.label());
+                                            }
+                                        });
+                                });
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("État du service :");
+                                    ui.strong(svc.as_ref().map_or("", |s| full_state(s.state)));
+                                });
+                                ui.horizontal(|ui| {
+                                    for (txt, a) in [
+                                        ("Démarrer", Action::Start),
+                                        ("Arrêter", Action::Stop),
+                                        ("Suspendre", Action::Pause),
+                                        ("Reprendre", Action::Resume),
+                                    ] {
+                                        let ok = !busy && svc.as_ref().map_or(false, |s| can(s, a));
+                                        if ui.add_enabled(ok, egui::Button::new(txt)).clicked() {
+                                            if matches!(a, Action::Start) && !dlg.args.trim().is_empty() {
+                                                start_args = true;
+                                            } else {
+                                                *action = Some((dlg.name.clone(), a));
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.add_space(12.0);
+                                ui.label("Vous pouvez spécifier les paramètres qui s’appliquent au démarrage du service.");
+                                ui.horizontal(|ui| {
+                                    ui.label("Paramètres de démarrage :");
+                                    ui.add(egui::TextEdit::singleline(&mut dlg.args).desired_width(f32::INFINITY));
+                                });
+                            }
+                            1 => {
+                                ui.label("Ouvrir une session en tant que :");
+                                ui.add_space(4.0);
+                                if ui.radio(dlg.cur.local_system, "Compte système local").clicked() {
+                                    dlg.cur.local_system = true;
+                                }
+                                ui.indent("ind", |ui| {
+                                    let en = dlg.cur.local_system;
+                                    ui.add_enabled(
+                                        en,
+                                        egui::Checkbox::new(&mut dlg.cur.interactive, "Autoriser le service à interagir avec le Bureau"),
+                                    );
+                                });
+                                if ui.radio(!dlg.cur.local_system, "Ce compte :").clicked() {
+                                    dlg.cur.local_system = false;
+                                }
+                                let en = !dlg.cur.local_system;
+                                ui.add_enabled_ui(en, |ui| {
+                                    ui.indent("ind2", |ui| {
+                                        egui::Grid::new("g_acc").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                                            ui.label("Compte :");
+                                            ui.add(egui::TextEdit::singleline(&mut dlg.cur.account).desired_width(220.0));
+                                            ui.end_row();
+                                            ui.label("Mot de passe :");
+                                            ui.add(egui::TextEdit::singleline(&mut dlg.password).password(true).desired_width(220.0));
+                                            ui.end_row();
+                                            ui.label("Confirmer le mot de passe :");
+                                            ui.add(egui::TextEdit::singleline(&mut dlg.confirm).password(true).desired_width(220.0));
+                                            ui.end_row();
+                                        });
+                                    });
+                                });
+                            }
+                            2 => {
+                                ui.label("Sélectionnez la réponse de l’ordinateur en cas de défaillance de ce service.");
+                                ui.add_space(4.0);
+                                let opts = [
+                                    (0u32, "Ne rien faire"),
+                                    (1, "Redémarrer le service"),
+                                    (2, "Redémarrer l’ordinateur"),
+                                    (3, "Exécuter un programme"),
+                                ];
+                                egui::Grid::new("g_rec").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                                    for (i, lbl) in ["Première défaillance :", "Deuxième défaillance :", "Défaillances suivantes :"].iter().enumerate() {
+                                        ui.label(*lbl);
+                                        let cur = dlg.cur.recovery.actions[i];
+                                        let txt = opts.iter().find(|o| o.0 == cur).map_or("", |o| o.1);
+                                        egui::ComboBox::from_id_salt(("rec", i)).width(220.0).selected_text(txt).show_ui(ui, |ui| {
+                                            for (v, t) in opts {
+                                                ui.selectable_value(&mut dlg.cur.recovery.actions[i], v, t);
+                                            }
+                                        });
+                                        ui.end_row();
+                                    }
+                                    ui.label("Réinitialiser le compteur de défaillances après :");
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::DragValue::new(&mut dlg.cur.recovery.reset_days).range(0..=9999));
+                                        ui.label("jours");
+                                    });
+                                    ui.end_row();
+                                    ui.label("Redémarrer le service après :");
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::DragValue::new(&mut dlg.cur.recovery.restart_minutes).range(0..=9999));
+                                        ui.label("minutes");
+                                    });
+                                    ui.end_row();
+                                });
+                                ui.add_space(6.0);
+                                ui.checkbox(&mut dlg.cur.recovery.on_non_crash, "Activer les actions en cas d’arrêt avec erreur.");
+                                ui.add_space(6.0);
+                                let prog = dlg.cur.recovery.actions.iter().any(|&a| a == 3);
+                                ui.add_enabled_ui(prog, |ui| {
+                                    ui.group(|ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label("Exécuter un programme");
+                                        egui::Grid::new("g_prog").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                                            ui.label("Programme :");
+                                            ui.add(egui::TextEdit::singleline(&mut dlg.cur.recovery.program).desired_width(260.0));
+                                            ui.end_row();
+                                            ui.label("Paramètres de ligne de commande :");
+                                            ui.add(egui::TextEdit::singleline(&mut dlg.cur.recovery.params).desired_width(260.0));
+                                            ui.end_row();
+                                        });
+                                        ui.checkbox(&mut dlg.cur.recovery.append_fail, "Placer le nombre d’erreurs en fin de ligne de commande (/fail=%1%)");
+                                    });
+                                });
+                            }
+                            4 => {
+                                match &dlg.sig {
+                                    None => {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label("Vérification de la signature…");
+                                        });
+                                    }
+                                    Some(Err(e)) => {
+                                        ui.colored_label(Color32::from_rgb(200, 40, 40), e);
+                                    }
+                                    Some(Ok(rows)) => {
+                                        ui.label("Signature numérique de l’exécutable de ce service :");
+                                        ui.add_space(6.0);
+                                        egui::Grid::new("g_sig").num_columns(2).spacing([20.0, 14.0]).show(ui, |ui| {
+                                            for (k, v) in rows {
+                                                ui.label(format!("{k} :"));
+                                                ui.add(egui::Label::new(v).wrap());
+                                                ui.end_row();
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {
+                                ui.label("Certains services dépendent d’autres services, pilotes système ou groupes d’ordre de chargement. Si un composant système est arrêté ou ne fonctionne pas correctement, les services dépendants peuvent être affectés.");
+                                ui.add_space(6.0);
+                                ui.strong(&shown);
+                                ui.add_space(4.0);
+                                ui.label("Ce service dépend des composants système suivants :");
+                                egui::ScrollArea::vertical().id_salt("deps").max_height(100.0).auto_shrink([false, false]).show(ui, |ui| {
+                                    if deps.is_empty() {
+                                        ui.weak("<Pas de dépendances>");
+                                    }
+                                    for d in &deps {
+                                        ui.label(format!("⚙ {d}"));
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.label("Les composants système suivants dépendent de ce service :");
+                                egui::ScrollArea::vertical().id_salt("depn").max_height(100.0).auto_shrink([false, false]).show(ui, |ui| {
+                                    if dependents.is_empty() {
+                                        ui.weak("<Pas de dépendances>");
+                                    }
+                                    for d in &dependents {
+                                        ui.label(format!("⚙ {d}"));
+                                    }
+                                });
+                            }
+                        }
+                    }
+
+                    ui.separator();
+                    if !dlg.error.is_empty() {
+                        ui.colored_label(Color32::from_rgb(200, 40, 40), &dlg.error);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let dirty = dlg.loaded && !dlg.applying && (dlg.cur != dlg.orig || !dlg.password.is_empty());
+                        if ui.add_enabled(dirty, egui::Button::new("Appliquer")).clicked() {
+                            apply = Some(false);
+                        }
+                        if ui.button("Annuler").clicked() {
+                            close = true;
+                        }
+                        if ui.add_enabled(dlg.loaded && !dlg.applying, egui::Button::new("OK")).clicked() {
+                            if dirty {
+                                apply = Some(true);
+                            } else {
+                                close = true;
+                            }
+                        }
+                    });
+                });
+
+            if want_sig {
+                dlg.sig_loading = true;
+                let (tx, ctx, name, path) = (self.tx.clone(), self.ctx.clone(), dlg.name.clone(), dlg.cur.path.clone());
+                std::thread::spawn(move || {
+                    let r = scm::signature(&path);
+                    let _ = tx.send(Msg::SigLoaded(name, r));
+                    ctx.request_repaint();
+                });
+            }
+            if start_args {
+                let args: Vec<String> = dlg.args.split_whitespace().map(String::from).collect();
+                self.start_with_args(dlg.name.clone(), args);
+            }
+            if close {
+                return;
+            }
+            self.props = Some(dlg);
+            if let Some(c) = apply {
+                self.apply_props(c);
+            }
+        }
+
         fn pump(&mut self) {
             while let Ok(m) = self.rx.try_recv() {
                 match m {
@@ -167,6 +551,57 @@ mod app {
                                 self.dirty = true;
                             }
                         }
+                    }
+                    Msg::PropsLoaded(name, r) => {
+                        if let Some(d) = self.props.as_mut() {
+                            if d.name == name {
+                                match r {
+                                    Ok((p, deps, depn)) => {
+                                        d.orig = p.clone();
+                                        d.cur = p;
+                                        d.deps = deps;
+                                        d.dependents = depn;
+                                        d.loaded = true;
+                                    }
+                                    Err(e) => d.error = e,
+                                }
+                            }
+                        }
+                    }
+                    Msg::SigLoaded(name, r) => {
+                        if let Some(d) = self.props.as_mut() {
+                            if d.name == name {
+                                d.sig = Some(r);
+                                d.sig_loading = false;
+                            }
+                        }
+                    }
+                    Msg::Applied { res, close } => {
+                        let mut ok = false;
+                        if let Some(d) = self.props.as_mut() {
+                            d.applying = false;
+                            match &res {
+                                Ok(()) => {
+                                    ok = true;
+                                    if !close {
+                                        d.orig = d.cur.clone();
+                                        d.password.clear();
+                                        d.confirm.clear();
+                                        d.error.clear();
+                                    }
+                                }
+                                Err(e) => d.error = e.clone(),
+                            }
+                        }
+                        if ok && close {
+                            self.props = None;
+                        }
+                        self.status = match res {
+                            Ok(()) => "Propriétés appliquées.".into(),
+                            Err(e) => format!("Modification impossible : {e}"),
+                        };
+                        self.loading = false;
+                        self.reload();
                     }
                     Msg::Done { label, res } => {
                         self.busy = false;
@@ -338,6 +773,7 @@ mod app {
             let mut do_reload = false;
             let mut do_export = false;
             let mut do_admin = false;
+            let mut open_props: Option<String> = None;
             let mut filter_changed = false;
 
             let sel: Option<ServiceInfo> = self
@@ -462,6 +898,9 @@ mod app {
                             if resp.clicked() || resp.secondary_clicked() {
                                 clicked = Some(s.name.clone());
                             }
+                            if resp.double_clicked() {
+                                open_props = Some(s.name.clone());
+                            }
                             resp.context_menu(|ui| {
                                 for (txt, a) in [
                                     ("Démarrer", Action::Start),
@@ -474,6 +913,11 @@ mod app {
                                         action = Some((s.name.clone(), a));
                                         ui.close_menu();
                                     }
+                                }
+                                ui.separator();
+                                if ui.button("Propriétés").clicked() {
+                                    open_props = Some(s.name.clone());
+                                    ui.close_menu();
                                 }
                             });
                         });
@@ -493,6 +937,10 @@ mod app {
             if let Some(c) = clicked {
                 self.selected = Some(c);
             }
+            if let Some(n) = open_props {
+                self.open_props(n);
+            }
+            self.show_props(ctx, &mut action);
             if filter_changed {
                 self.dirty = true;
             }
