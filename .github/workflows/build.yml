@@ -27,7 +27,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: services-rs-windows-x64
-          path: target/release/services-rs.exe
+          path: target/release/hyperservices.exe
           if-no-files-found: error
 
   release:
