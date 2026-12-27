@@ -26,7 +26,7 @@ jobs:
       - name: Upload de l'exécutable
         uses: actions/upload-artifact@v4
         with:
-          name: services-rs-windows-x64
+          name: hyperservices-windows-x64
           path: target/release/hyperservices.exe
           if-no-files-found: error
 
@@ -40,8 +40,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: services-rs-windows-x64
+          name: hyperservices-windows-x64
 
       - uses: softprops/action-gh-release@v2
         with:
-          files: services-rs.exe
+          files: hyperservices.exe

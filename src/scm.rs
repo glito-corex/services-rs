@@ -1,5 +1,6 @@
 //! Accès natif au gestionnaire de contrôle des services (SCM) de Windows.
 
+use crate::i18n::{tr, trf};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
@@ -37,15 +38,15 @@ pub struct ServiceInfo {
 impl ServiceInfo {
     pub fn start_label(&self) -> &'static str {
         match (self.start_type, self.delayed, self.trigger) {
-            (2, true, true) => "Automatique (début différé, déclenchement)",
-            (2, true, false) => "Automatique (début différé)",
-            (2, false, true) => "Automatique (déclenchement)",
-            (2, false, false) => "Automatique",
-            (3, _, true) => "Manuel (déclenchement)",
-            (3, _, false) => "Manuel",
-            (4, _, _) => "Désactivé",
-            (0, _, _) => "Démarrage",
-            (1, _, _) => "Système",
+            (2, true, true) => tr("start.auto_delayed_trigger"),
+            (2, true, false) => tr("start.auto_delayed"),
+            (2, false, true) => tr("start.auto_trigger"),
+            (2, false, false) => tr("start.auto"),
+            (3, _, true) => tr("start.manual_trigger"),
+            (3, _, false) => tr("start.manual"),
+            (4, _, _) => tr("start.disabled"),
+            (0, _, _) => tr("start.boot"),
+            (1, _, _) => tr("start.system"),
             _ => "?",
         }
     }
@@ -53,12 +54,12 @@ impl ServiceInfo {
 
 pub fn state_label(state: u32) -> &'static str {
     match state {
-        4 => "En cours d’exécution",
-        7 => "Suspendu",
-        2 => "Démarrage…",
-        3 => "Arrêt…",
-        5 => "Reprise…",
-        6 => "Suspension…",
+        4 => tr("state.running"),
+        7 => tr("state.paused"),
+        2 => tr("state.starting"),
+        3 => tr("state.stopping"),
+        5 => tr("state.resuming"),
+        6 => tr("state.pausing"),
         _ => "",
     }
 }
@@ -83,10 +84,10 @@ impl StartKind {
     }
     pub fn label(self) -> &'static str {
         match self {
-            StartKind::Auto => "Automatique",
-            StartKind::AutoDelayed => "Automatique (début différé)",
-            StartKind::Manual => "Manuel",
-            StartKind::Disabled => "Désactivé",
+            StartKind::Auto => tr("start.auto"),
+            StartKind::AutoDelayed => tr("start.auto_delayed"),
+            StartKind::Manual => tr("start.manual"),
+            StartKind::Disabled => tr("start.disabled"),
         }
     }
 }
@@ -136,11 +137,11 @@ fn resolve_indirect(s: &str) -> String {
 fn friendly_account(a: &str) -> String {
     let l = a.to_lowercase();
     if l == "localsystem" || l.is_empty() {
-        "Système local".into()
+        tr("account.local_system").into()
     } else if l == "nt authority\\localservice" {
-        "Service local".into()
+        tr("account.local_service").into()
     } else if l == "nt authority\\networkservice" {
-        "Service réseau".into()
+        tr("account.network_service").into()
     } else {
         a.to_owned()
     }
@@ -148,14 +149,14 @@ fn friendly_account(a: &str) -> String {
 
 pub fn err_msg(code: u32) -> String {
     match code {
-        5 => "Accès refusé (lancez l’application en tant qu’administrateur).".into(),
-        1051 => "Impossible d’arrêter : d’autres services en dépendent.".into(),
-        1053 => "Le service n’a pas répondu à temps.".into(),
-        1056 => "Le service est déjà en cours d’exécution.".into(),
-        1058 => "Le service est désactivé.".into(),
-        1060 => "Le service n’existe pas.".into(),
-        1062 => "Le service n’est pas démarré.".into(),
-        c => format!("Erreur Windows {c}."),
+        5 => tr("err.access_denied").into(),
+        1051 => tr("err.dependents").into(),
+        1053 => tr("err.timeout").into(),
+        1056 => tr("err.already_running").into(),
+        1058 => tr("err.disabled").into(),
+        1060 => tr("err.not_found").into(),
+        1062 => tr("err.not_started").into(),
+        c => trf("err.generic", &[("code", &c.to_string())]),
     }
 }
 
@@ -905,32 +906,31 @@ foreach ($n in @($name, ($name -replace '_[0-9A-Fa-f]{4,8}$', ''))) {
     if ($v) { $dll = [Environment]::ExpandEnvironmentVariables($v); break }
   } catch {}
 }
-if ($dll) { $p = $dll; $kind = 'Bibliothèque (DLL) du service' } else { $p = $exe; $kind = 'Exécutable du service' }
-"Fichier`t$p"
-"Type de fichier`t$kind"
-if ($dll) { "Hébergé par`t$exe" }
-if (-not (Test-Path -LiteralPath $p)) { "État`tFichier introuvable"; exit }
+if ($dll) { $p = $dll; $kind = 'dll' } else { $p = $exe; $kind = 'exe' }
+"file`t$p"
+"kind`t$kind"
+if ($dll) { "host`t$exe" }
+if (-not (Test-Path -LiteralPath $p)) { "state`tmissing"; exit }
 $s = Get-AuthenticodeSignature -LiteralPath $p
 $k = [string]$s.Status
 $st = switch ($k) {
-  'Valid' { 'Signature valide' }
-  'NotSigned' { 'Aucune signature numérique' }
-  'HashMismatch' { 'Fichier modifié après la signature (signature invalide)' }
-  'NotTrusted' { 'Signature non approuvée' }
-  'UnknownError' { 'Signature non vérifiable' }
-  default { $k }
+  'Valid' { 'valid' }
+  'NotSigned' { 'unsigned' }
+  'HashMismatch' { 'hash_mismatch' }
+  'NotTrusted' { 'untrusted' }
+  default { 'unknown' }
 }
-"État`t$st"
+"state`t$st"
 $ty = [string]$s.SignatureType
-if ($ty -eq 'Authenticode') { "Type de signature`tAuthenticode (intégrée au fichier)" }
-elseif ($ty -eq 'Catalog') { "Type de signature`tCatalogue Windows (signature hors fichier)" }
+if ($ty -eq 'Authenticode') { "sigtype`tauthenticode" }
+elseif ($ty -eq 'Catalog') { "sigtype`tcatalog" }
 $c = $s.SignerCertificate
 if ($c) {
-  "Nom du signataire`t$($c.GetNameInfo('SimpleName', $false))"
-  "Émetteur`t$($c.GetNameInfo('SimpleName', $true))"
-  "Certificat valide à partir du`t$($c.NotBefore.ToString('dd/MM/yyyy HH:mm'))"
-  "Certificat valide jusqu’au`t$($c.NotAfter.ToString('dd/MM/yyyy HH:mm'))"
-  "Empreinte`t$($c.Thumbprint)"
+  "signer`t$($c.GetNameInfo('SimpleName', $false))"
+  "issuer`t$($c.GetNameInfo('SimpleName', $true))"
+  "cert_from`t$($c.NotBefore.ToString('dd/MM/yyyy HH:mm'))"
+  "cert_to`t$($c.NotAfter.ToString('dd/MM/yyyy HH:mm'))"
+  "thumb`t$($c.Thumbprint)"
 }
 $tsDate = $null
 try {
@@ -948,9 +948,9 @@ try {
     }
   }
 } catch {}
-if ($tsDate) { "Horodatage`t$($tsDate.ToString('dd/MM/yyyy HH:mm:ss'))" }
+if ($tsDate) { "timestamp`t$($tsDate.ToString('dd/MM/yyyy HH:mm:ss'))" }
 $t = $s.TimeStamperCertificate
-if ($t) { "Autorité d’horodatage`t$($t.GetNameInfo('SimpleName', $false))" }
+if ($t) { "tsa`t$($t.GetNameInfo('SimpleName', $false))" }
 "##;
 
 /// Lit la signature Authenticode de l'exécutable du service (appelé uniquement à la demande).
@@ -958,12 +958,12 @@ pub fn signature(name: &str, cmd: &str) -> Result<Vec<(String, String)>, String>
     use std::os::windows::process::CommandExt;
     let exe = exe_of(cmd);
     if exe.is_empty() {
-        return Err("Fichier exécutable introuvable.".into());
+        return Err(tr("sig.err_no_file").into());
     }
     let file = std::env::temp_dir().join(format!("hyperservices-sig-{}.ps1", std::process::id()));
     let mut data = vec![0xEF, 0xBB, 0xBF];
     data.extend_from_slice(SIG_SCRIPT.as_bytes());
-    std::fs::write(&file, data).map_err(|e| format!("Écriture impossible : {e}"))?;
+    std::fs::write(&file, data).map_err(|e| trf("err.write", &[("error", &e.to_string())]))?;
     let out = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&file)
@@ -972,7 +972,7 @@ pub fn signature(name: &str, cmd: &str) -> Result<Vec<(String, String)>, String>
         .creation_flags(0x0800_0000)
         .output();
     let _ = std::fs::remove_file(&file);
-    let out = out.map_err(|e| format!("PowerShell indisponible : {e}"))?;
+    let out = out.map_err(|e| trf("sig.err_powershell", &[("error", &e.to_string())]))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let mut rows = Vec::new();
     for line in text.lines() {
@@ -984,7 +984,7 @@ pub fn signature(name: &str, cmd: &str) -> Result<Vec<(String, String)>, String>
         }
     }
     if rows.is_empty() {
-        return Err("Impossible de lire la signature numérique.".into());
+        return Err(tr("sig.err_read").into());
     }
     Ok(rows)
 }
