@@ -785,8 +785,21 @@ pub fn exe_of(cmd: &str) -> String {
 
 const SIG_SCRIPT: &str = r##"$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$p = [Environment]::ExpandEnvironmentVariables($env:SVC_EXE)
-if (-not (Test-Path -LiteralPath $p)) { "ERR`tFichier introuvable : $p"; exit }
+$exe = [Environment]::ExpandEnvironmentVariables($env:SVC_EXE)
+$name = $env:SVC_NAME
+# Services hébergés par svchost : le vrai code est dans la DLL déclarée dans Parameters\ServiceDll.
+$dll = $null
+foreach ($n in @($name, ($name -replace '_[0-9A-Fa-f]{4,8}$', ''))) {
+  try {
+    $v = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$n\Parameters" -Name ServiceDll -ErrorAction Stop).ServiceDll
+    if ($v) { $dll = [Environment]::ExpandEnvironmentVariables($v); break }
+  } catch {}
+}
+if ($dll) { $p = $dll; $kind = 'Bibliothèque (DLL) du service' } else { $p = $exe; $kind = 'Exécutable du service' }
+"Fichier`t$p"
+"Type de fichier`t$kind"
+if ($dll) { "Hébergé par`t$exe" }
+if (-not (Test-Path -LiteralPath $p)) { "État`tFichier introuvable"; exit }
 $s = Get-AuthenticodeSignature -LiteralPath $p
 $k = [string]$s.Status
 $st = switch ($k) {
@@ -797,14 +810,16 @@ $st = switch ($k) {
   'UnknownError' { 'Signature non vérifiable' }
   default { $k }
 }
-"Fichier`t$p"
 "État`t$st"
+$ty = [string]$s.SignatureType
+if ($ty -eq 'Authenticode') { "Type de signature`tAuthenticode (intégrée au fichier)" }
+elseif ($ty -eq 'Catalog') { "Type de signature`tCatalogue Windows (signature hors fichier)" }
 $c = $s.SignerCertificate
 if ($c) {
   "Nom du signataire`t$($c.GetNameInfo('SimpleName', $false))"
   "Émetteur`t$($c.GetNameInfo('SimpleName', $true))"
-  "Valide à partir du`t$($c.NotBefore.ToString('dd/MM/yyyy HH:mm'))"
-  "Valide jusqu’au`t$($c.NotAfter.ToString('dd/MM/yyyy HH:mm'))"
+  "Certificat valide à partir du`t$($c.NotBefore.ToString('dd/MM/yyyy HH:mm'))"
+  "Certificat valide jusqu’au`t$($c.NotAfter.ToString('dd/MM/yyyy HH:mm'))"
   "Empreinte`t$($c.Thumbprint)"
 }
 $t = $s.TimeStamperCertificate
@@ -812,7 +827,7 @@ if ($t) { "Horodatage`t$($t.GetNameInfo('SimpleName', $false))" }
 "##;
 
 /// Lit la signature Authenticode de l'exécutable du service (appelé uniquement à la demande).
-pub fn signature(cmd: &str) -> Result<Vec<(String, String)>, String> {
+pub fn signature(name: &str, cmd: &str) -> Result<Vec<(String, String)>, String> {
     use std::os::windows::process::CommandExt;
     let exe = exe_of(cmd);
     if exe.is_empty() {
@@ -826,6 +841,7 @@ pub fn signature(cmd: &str) -> Result<Vec<(String, String)>, String> {
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&file)
         .env("SVC_EXE", &exe)
+        .env("SVC_NAME", name)
         .creation_flags(0x0800_0000)
         .output();
     let _ = std::fs::remove_file(&file);

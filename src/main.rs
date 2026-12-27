@@ -41,6 +41,8 @@ mod app {
         error: String,
         sig: Option<Result<Vec<(String, String)>, String>>,
         sig_loading: bool,
+        tree_h: [f32; 2],
+        copied_at: Option<std::time::Instant>,
     }
 
     fn full_state(state: u32) -> &'static str {
@@ -85,6 +87,13 @@ mod app {
         .clone()
     }
 
+    fn load_copy_icon(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        let img = image::load_from_memory(include_bytes!("../icon/copy.png")).ok()?.into_rgba8();
+        let (w, h) = img.dimensions();
+        let ci = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+        Some(ctx.load_texture("copy_icon", ci, egui::TextureOptions::LINEAR))
+    }
+
     pub struct App {
         services: Vec<ServiceInfo>,
         view: Vec<usize>,
@@ -97,6 +106,7 @@ mod app {
         busy: bool,
         loading: bool,
         props: Option<PropsDialog>,
+        copy_tex: Option<egui::TextureHandle>,
         tx: Sender<Msg>,
         rx: Receiver<Msg>,
         ctx: egui::Context,
@@ -121,6 +131,7 @@ mod app {
                 busy: false,
                 loading: false,
                 props: None,
+                copy_tex: None,
                 tx: tx.clone(),
                 rx,
                 ctx: cc.egui_ctx.clone(),
@@ -241,6 +252,12 @@ mod app {
                 .map(|s| (s.name.to_lowercase(), (s.display.clone(), s.state)))
                 .collect();
             let busy = self.busy;
+            if self.copy_tex.is_none() {
+                self.copy_tex = load_copy_icon(ctx);
+            }
+            let copy_tex = self.copy_tex.clone();
+            let mut did_copy = false;
+            let copied_recent = dlg.copied_at.map_or(false, |t| t.elapsed().as_secs_f32() < 1.5);
 
             let mut close = false;
             let mut apply: Option<bool> = None;
@@ -464,24 +481,60 @@ mod app {
                                         ui.colored_label(Color32::from_rgb(200, 40, 40), e);
                                     }
                                     Some(Ok(rows)) => {
-                                        ui.label("Signature numérique de l’exécutable de ce service :");
+                                        let green = Color32::from_rgb(46, 170, 80);
+                                        let red = Color32::from_rgb(220, 70, 70);
+                                        ui.label("Signature numérique du fichier qui fait tourner ce service :");
                                         ui.add_space(6.0);
                                         egui::Grid::new("g_sig").num_columns(2).spacing([20.0, 14.0]).show(ui, |ui| {
                                             for (k, v) in rows {
                                                 ui.label(format!("{k} :"));
-                                                ui.add(egui::Label::new(v).wrap());
+                                                if k == "État" {
+                                                    let col = if v.starts_with("Signature valide") { green } else { red };
+                                                    ui.add(egui::Label::new(egui::RichText::new(v).strong().color(col)).wrap());
+                                                } else if k == "Empreinte" {
+                                                    ui.horizontal(|ui| {
+                                                        ui.add(egui::Label::new(egui::RichText::new(v).monospace().size(12.5)).wrap());
+                                                        let clicked = match &copy_tex {
+                                                            Some(t) => ui
+                                                                .add(egui::ImageButton::new(
+                                                                    egui::Image::new(t).fit_to_exact_size(egui::vec2(16.0, 16.0)),
+                                                                ))
+                                                                .on_hover_text("Copier l’empreinte")
+                                                                .clicked(),
+                                                            None => ui.small_button("Copier").clicked(),
+                                                        };
+                                                        if clicked {
+                                                            ui.ctx().copy_text(v.clone());
+                                                            did_copy = true;
+                                                        }
+                                                        if copied_recent {
+                                                            ui.weak("Copié");
+                                                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
+                                                        }
+                                                    });
+                                                } else {
+                                                    ui.add(egui::Label::new(v).wrap());
+                                                }
                                                 ui.end_row();
                                             }
                                         });
+                                        if rows.iter().any(|(k, _)| k.starts_with("Certificat")) {
+                                            ui.add_space(4.0);
+                                            ui.weak("Les dates « Certificat valide… » concernent le certificat du signataire, pas la signature : une signature horodatée reste valide après l’expiration du certificat.");
+                                        }
                                     }
                                 }
                             }
                             _ => {
                                 ui.label("Certains services dépendent d’autres services, pilotes système ou groupes d’ordre de chargement. Si un composant système est arrêté ou ne fonctionne pas correctement, les services dépendants peuvent être affectés.");
+                                let st = svc.as_ref().map_or(0, |s| s.state);
                                 ui.horizontal(|ui| {
-                                    dot(ui, state_color(svc.as_ref().map_or(0, |s| s.state), true));
+                                    dot(ui, state_color(st, true));
                                     ui.strong(&shown);
-                                    ui.add_space(12.0);
+                                    ui.label(egui::RichText::new(format!("— {}", full_state(st))).color(state_color(st, true)));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.weak("Légende des pastilles :");
                                     for (c, t) in [
                                         (state_color(4, true), "en cours"),
                                         (state_color(1, true), "arrêté"),
@@ -492,21 +545,31 @@ mod app {
                                     }
                                 });
                                 ui.separator();
-                                let h = ((ui.available_height() - 80.0) / 2.0).max(80.0);
+                                // Chaque arbre prend la hauteur de son contenu (replié = compact) ; il grandit quand on déplie.
+                                let avail = (ui.available_height() - 70.0).max(120.0);
+                                let [c1, c2] = dlg.tree_h;
+                                let m1 = if c2 <= avail * 0.5 { (avail - c2).max(avail * 0.5) } else { avail * 0.5 };
+                                let m2 = if c1 <= avail * 0.5 { (avail - c1).max(avail * 0.5) } else { avail * 0.5 };
                                 ui.label("Ce service dépend des composants suivants :");
-                                egui::ScrollArea::vertical().id_salt("deps").max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+                                let o1 = egui::ScrollArea::vertical().id_salt("deps").max_height(m1).auto_shrink([false, true]).show(ui, |ui| {
                                     if dlg.deps.is_empty() {
                                         ui.weak("<Pas de dépendances>");
                                     }
                                     draw_tree(ui, &dlg.deps, &info, &format!("d/{}", dlg.name));
                                 });
+                                ui.add_space(6.0);
                                 ui.label("Les composants suivants dépendent de ce service :");
-                                egui::ScrollArea::vertical().id_salt("depn").max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+                                let o2 = egui::ScrollArea::vertical().id_salt("depn").max_height(m2).auto_shrink([false, true]).show(ui, |ui| {
                                     if dlg.dependents.is_empty() {
                                         ui.weak("<Pas de dépendances>");
                                     }
                                     draw_tree(ui, &dlg.dependents, &info, &format!("p/{}", dlg.name));
                                 });
+                                let new_h = [o1.content_size.y, o2.content_size.y];
+                                if (new_h[0] - c1).abs() > 1.0 || (new_h[1] - c2).abs() > 1.0 {
+                                    dlg.tree_h = new_h;
+                                    ui.ctx().request_repaint();
+                                }
                             }
                         }
                     }
@@ -517,11 +580,14 @@ mod app {
                 }
             });
 
+            if did_copy {
+                dlg.copied_at = Some(std::time::Instant::now());
+            }
             if want_sig {
                 dlg.sig_loading = true;
                 let (tx, ctx, name, path) = (self.tx.clone(), self.ctx.clone(), dlg.name.clone(), dlg.cur.path.clone());
                 std::thread::spawn(move || {
-                    let r = scm::signature(&path);
+                    let r = scm::signature(&name, &path);
                     let _ = tx.send(Msg::SigLoaded(name, r));
                     ctx.request_repaint();
                 });
