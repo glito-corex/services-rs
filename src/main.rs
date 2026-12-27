@@ -19,7 +19,7 @@ mod app {
         Loaded(Result<Vec<ServiceInfo>, String>),
         States(Vec<(String, u32, u32)>),
         Done { label: String, res: Result<(), String> },
-        PropsLoaded(String, Result<(scm::Props, Vec<String>, Vec<String>), String>),
+        PropsLoaded(String, Result<(scm::Props, Vec<scm::DepNode>, Vec<scm::DepNode>), String>),
         Applied { res: Result<(), String>, close: bool },
         SigLoaded(String, Result<Vec<(String, String)>, String>),
     }
@@ -36,8 +36,8 @@ mod app {
         password: String,
         confirm: String,
         args: String,
-        deps: Vec<String>,
-        dependents: Vec<String>,
+        deps: Vec<scm::DepNode>,
+        dependents: Vec<scm::DepNode>,
         error: String,
         sig: Option<Result<Vec<(String, String)>, String>>,
         sig_loading: bool,
@@ -174,7 +174,7 @@ mod app {
             let tx = self.tx.clone();
             let ctx = self.ctx.clone();
             std::thread::spawn(move || {
-                let r = scm::load_props(&name).map(|p| (p, scm::dependencies(&name), scm::dependents(&name)));
+                let r = scm::load_props(&name).map(|p| (p, scm::dep_tree(&name), scm::dependents_tree(&name)));
                 let _ = tx.send(Msg::PropsLoaded(name, r));
                 ctx.request_repaint();
             });
@@ -220,19 +220,15 @@ mod app {
         }
 
         fn show_props(&mut self, ctx: &egui::Context, action: &mut Option<(String, Action)>) {
-            use egui::{Align, Align2, Color32, Layout};
+            use egui::{Align, Color32, Layout};
             let Some(mut dlg) = self.props.take() else { return };
 
             let svc = self.services.iter().find(|s| s.name == dlg.name).cloned();
-            let disp = |n: &String| {
-                self.services
-                    .iter()
-                    .find(|s| s.name.eq_ignore_ascii_case(n))
-                    .map(|s| s.display.clone())
-                    .unwrap_or_else(|| n.clone())
-            };
-            let deps: Vec<String> = dlg.deps.iter().map(disp).collect();
-            let dependents: Vec<String> = dlg.dependents.iter().map(disp).collect();
+            let info: HashMap<String, (String, u32)> = self
+                .services
+                .iter()
+                .map(|s| (s.name.to_lowercase(), (s.display.clone(), s.state)))
+                .collect();
             let busy = self.busy;
 
             let mut close = false;
@@ -243,15 +239,37 @@ mod app {
             let shown = if dlg.cur.display.is_empty() { dlg.name.clone() } else { dlg.cur.display.clone() };
             let title = format!("Propriétés de {shown} (Ordinateur local)");
 
-            egui::Window::new(title)
-                .id(egui::Id::new("props_window"))
-                .collapsible(false)
-                .resizable(false)
-                .pivot(Align2::CENTER_CENTER)
-                .default_pos(ctx.screen_rect().center())
-                .default_width(500.0)
-                .show(ctx, |ui| {
-                    ui.set_width(500.0);
+            let builder = egui::ViewportBuilder::default()
+                .with_title(title)
+                .with_inner_size([540.0, 560.0])
+                .with_min_inner_size([480.0, 380.0]);
+            ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("props_viewport"), builder, |ctx, _class| {
+                egui::TopBottomPanel::bottom("props_btns").show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                    ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+                    ui.add_space(4.0);
+                                        if !dlg.error.is_empty() {
+                        ui.colored_label(Color32::from_rgb(200, 40, 40), &dlg.error);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let dirty = dlg.loaded && !dlg.applying && (dlg.cur != dlg.orig || !dlg.password.is_empty());
+                        if ui.add_enabled(dirty, egui::Button::new("Appliquer")).clicked() {
+                            apply = Some(false);
+                        }
+                        if ui.button("Annuler").clicked() {
+                            close = true;
+                        }
+                        if ui.add_enabled(dlg.loaded && !dlg.applying, egui::Button::new("OK")).clicked() {
+                            if dirty {
+                                apply = Some(true);
+                            } else {
+                                close = true;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
                     ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
                     if dlg.tab == 4 && dlg.loaded && dlg.sig.is_none() && !dlg.sig_loading {
@@ -272,7 +290,6 @@ mod app {
                             });
                         }
                     } else {
-                        ui.set_min_height(400.0);
                         match dlg.tab {
                             0 => {
                                 egui::Grid::new("g_general").num_columns(2).spacing([20.0, 16.0]).show(ui, |ui| {
@@ -447,53 +464,44 @@ mod app {
                             }
                             _ => {
                                 ui.label("Certains services dépendent d’autres services, pilotes système ou groupes d’ordre de chargement. Si un composant système est arrêté ou ne fonctionne pas correctement, les services dépendants peuvent être affectés.");
-                                ui.add_space(6.0);
-                                ui.strong(&shown);
-                                ui.add_space(4.0);
-                                ui.label("Ce service dépend des composants système suivants :");
-                                egui::ScrollArea::vertical().id_salt("deps").max_height(100.0).auto_shrink([false, false]).show(ui, |ui| {
-                                    if deps.is_empty() {
-                                        ui.weak("<Pas de dépendances>");
-                                    }
-                                    for d in &deps {
-                                        ui.label(format!("⚙ {d}"));
+                                ui.horizontal(|ui| {
+                                    dot(ui, state_color(svc.as_ref().map_or(0, |s| s.state), true));
+                                    ui.strong(&shown);
+                                    ui.add_space(12.0);
+                                    for (c, t) in [
+                                        (state_color(4, true), "en cours"),
+                                        (state_color(1, true), "arrêté"),
+                                        (state_color(7, true), "suspendu"),
+                                    ] {
+                                        dot(ui, c);
+                                        ui.weak(t);
                                     }
                                 });
-                                ui.add_space(6.0);
-                                ui.label("Les composants système suivants dépendent de ce service :");
-                                egui::ScrollArea::vertical().id_salt("depn").max_height(100.0).auto_shrink([false, false]).show(ui, |ui| {
-                                    if dependents.is_empty() {
+                                ui.separator();
+                                let h = ((ui.available_height() - 80.0) / 2.0).max(80.0);
+                                ui.label("Ce service dépend des composants suivants :");
+                                egui::ScrollArea::vertical().id_salt("deps").max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+                                    if dlg.deps.is_empty() {
                                         ui.weak("<Pas de dépendances>");
                                     }
-                                    for d in &dependents {
-                                        ui.label(format!("⚙ {d}"));
+                                    draw_tree(ui, &dlg.deps, &info, &format!("d/{}", dlg.name));
+                                });
+                                ui.label("Les composants suivants dépendent de ce service :");
+                                egui::ScrollArea::vertical().id_salt("depn").max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+                                    if dlg.dependents.is_empty() {
+                                        ui.weak("<Pas de dépendances>");
                                     }
+                                    draw_tree(ui, &dlg.dependents, &info, &format!("p/{}", dlg.name));
                                 });
                             }
                         }
                     }
 
-                    ui.separator();
-                    if !dlg.error.is_empty() {
-                        ui.colored_label(Color32::from_rgb(200, 40, 40), &dlg.error);
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let dirty = dlg.loaded && !dlg.applying && (dlg.cur != dlg.orig || !dlg.password.is_empty());
-                        if ui.add_enabled(dirty, egui::Button::new("Appliquer")).clicked() {
-                            apply = Some(false);
-                        }
-                        if ui.button("Annuler").clicked() {
-                            close = true;
-                        }
-                        if ui.add_enabled(dlg.loaded && !dlg.applying, egui::Button::new("OK")).clicked() {
-                            if dirty {
-                                apply = Some(true);
-                            } else {
-                                close = true;
-                            }
-                        }
-                    });
                 });
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    close = true;
+                }
+            });
 
             if want_sig {
                 dlg.sig_loading = true;
@@ -749,6 +757,52 @@ mod app {
             }
         }
         resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
+    fn state_color(state: u32, known: bool) -> egui::Color32 {
+        if !known {
+            return egui::Color32::from_gray(130);
+        }
+        match state {
+            4 => egui::Color32::from_rgb(46, 170, 80),
+            7 => egui::Color32::from_rgb(235, 160, 30),
+            _ => egui::Color32::from_gray(130),
+        }
+    }
+
+    fn dot(ui: &mut egui::Ui, color: egui::Color32) {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 14.0), egui::Sense::hover());
+        ui.painter().circle_filled(r.center(), 5.0, color);
+    }
+
+    /// Arbre graphique de dépendances : pastille de couleur selon l'état, branches repliables.
+    fn draw_tree(ui: &mut egui::Ui, nodes: &[scm::DepNode], info: &HashMap<String, (String, u32)>, path: &str) {
+        for (i, n) in nodes.iter().enumerate() {
+            let known = info.get(&n.name.to_lowercase());
+            let (label, color) = if n.is_group {
+                (format!("Groupe : {}", n.name), state_color(0, false))
+            } else {
+                match known {
+                    Some((d, st)) => (d.clone(), state_color(*st, true)),
+                    None => (n.name.clone(), state_color(0, false)),
+                }
+            };
+            if n.children.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(ui.spacing().indent);
+                    dot(ui, color);
+                    ui.label(label);
+                });
+            } else {
+                let id = ui.make_persistent_id((path, i));
+                egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
+                    .show_header(ui, |ui| {
+                        dot(ui, color);
+                        ui.label(label);
+                    })
+                    .body(|ui| draw_tree(ui, &n.children, info, &format!("{path}/{i}")));
+            }
+        }
     }
 
     fn can(s: &ServiceInfo, a: Action) -> bool {

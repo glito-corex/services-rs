@@ -608,7 +608,7 @@ pub fn load_props(name: &str) -> Result<Props, String> {
 }
 
 /// Services dont dépend directement `name` (groupes d'ordre de chargement ignorés).
-pub fn dependencies(name: &str) -> Vec<String> {
+pub fn config_deps(name: &str) -> Vec<String> {
     let Ok(h) = open_for(name, SERVICE_QUERY_CONFIG) else { return Vec::new() };
     unsafe {
         let mut needed = 0u32;
@@ -627,7 +627,7 @@ pub fn dependencies(name: &str) -> Vec<String> {
             return Vec::new();
         }
         let c = &*(buf.as_ptr() as *const QUERY_SERVICE_CONFIGW);
-        multisz(c.lpDependencies).into_iter().filter(|d| !d.starts_with('+')).collect()
+        multisz(c.lpDependencies).into_iter().collect()
     }
 }
 
@@ -844,4 +844,85 @@ pub fn signature(cmd: &str) -> Result<Vec<(String, String)>, String> {
         return Err("Impossible de lire la signature numérique.".into());
     }
     Ok(rows)
+}
+
+
+// ───────────────────────── arbre de dépendances ─────────────────────────
+
+#[derive(Clone, Debug, Default)]
+pub struct DepNode {
+    pub name: String,
+    pub is_group: bool,
+    pub children: Vec<DepNode>,
+}
+
+const MAX_DEPTH: usize = 8;
+const MAX_NODES: usize = 400;
+
+fn build_deps(name: &str, depth: usize, path: &mut Vec<String>, budget: &mut usize) -> Vec<DepNode> {
+    if depth >= MAX_DEPTH {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for d in config_deps(name) {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        if let Some(g) = d.strip_prefix('+') {
+            out.push(DepNode { name: g.to_string(), is_group: true, children: Vec::new() });
+            continue;
+        }
+        let lc = d.to_lowercase();
+        let children = if path.contains(&lc) {
+            Vec::new()
+        } else {
+            path.push(lc);
+            let c = build_deps(&d, depth + 1, path, budget);
+            path.pop();
+            c
+        };
+        out.push(DepNode { name: d, is_group: false, children });
+    }
+    out
+}
+
+/// Arbre des services dont `name` dépend (récursif, groupes d'ordre de chargement en feuilles).
+pub fn dep_tree(name: &str) -> Vec<DepNode> {
+    let mut budget = MAX_NODES;
+    build_deps(name, 0, &mut vec![name.to_lowercase()], &mut budget)
+}
+
+fn build_dependents(name: &str, depth: usize, path: &mut Vec<String>, budget: &mut usize) -> Vec<DepNode> {
+    if depth >= MAX_DEPTH {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for d in dependents(name) {
+        if *budget == 0 {
+            break;
+        }
+        // On ne garde que les dépendants directs ; les autres apparaissent plus bas dans l'arbre.
+        if !config_deps(&d).iter().any(|x| x.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        *budget -= 1;
+        let lc = d.to_lowercase();
+        let children = if path.contains(&lc) {
+            Vec::new()
+        } else {
+            path.push(lc);
+            let c = build_dependents(&d, depth + 1, path, budget);
+            path.pop();
+            c
+        };
+        out.push(DepNode { name: d, is_group: false, children });
+    }
+    out
+}
+
+/// Arbre des services qui dépendent de `name`.
+pub fn dependents_tree(name: &str) -> Vec<DepNode> {
+    let mut budget = MAX_NODES;
+    build_dependents(name, 0, &mut vec![name.to_lowercase()], &mut budget)
 }
