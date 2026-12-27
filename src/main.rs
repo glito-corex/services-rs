@@ -74,6 +74,17 @@ mod app {
         }
     }
 
+    /// Icône de l'application (icon/icon.png), décodée une seule fois.
+    pub fn app_icon() -> Option<std::sync::Arc<egui::IconData>> {
+        static ICON: std::sync::OnceLock<Option<std::sync::Arc<egui::IconData>>> = std::sync::OnceLock::new();
+        ICON.get_or_init(|| {
+            let img = image::load_from_memory(include_bytes!("../icon/icon.png")).ok()?.into_rgba8();
+            let (width, height) = img.dimensions();
+            Some(std::sync::Arc::new(egui::IconData { rgba: img.into_raw(), width, height }))
+        })
+        .clone()
+    }
+
     pub struct App {
         services: Vec<ServiceInfo>,
         view: Vec<usize>,
@@ -239,10 +250,13 @@ mod app {
             let shown = if dlg.cur.display.is_empty() { dlg.name.clone() } else { dlg.cur.display.clone() };
             let title = format!("Propriétés de {shown} (Ordinateur local)");
 
-            let builder = egui::ViewportBuilder::default()
+            let mut builder = egui::ViewportBuilder::default()
                 .with_title(title)
                 .with_inner_size([540.0, 560.0])
                 .with_min_inner_size([480.0, 380.0]);
+            if let Some(i) = app_icon() {
+                builder = builder.with_icon(i);
+            }
             ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("props_viewport"), builder, |ctx, _class| {
                 egui::TopBottomPanel::bottom("props_btns").show(ctx, |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
@@ -251,7 +265,7 @@ mod app {
                                         if !dlg.error.is_empty() {
                         ui.colored_label(Color32::from_rgb(200, 40, 40), &dlg.error);
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
                         let dirty = dlg.loaded && !dlg.applying && (dlg.cur != dlg.orig || !dlg.password.is_empty());
                         if ui.add_enabled(dirty, egui::Button::new("Appliquer")).clicked() {
                             apply = Some(false);
@@ -1016,12 +1030,13 @@ mod app {
 
 #[cfg(windows)]
 fn main() -> eframe::Result {
-    let opts = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1150.0, 680.0])
-            .with_title("Services"),
-        ..Default::default()
-    };
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([1150.0, 680.0])
+        .with_title("Services");
+    if let Some(i) = app::app_icon() {
+        viewport = viewport.with_icon(i);
+    }
+    let opts = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native("Services", opts, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
 }
 
