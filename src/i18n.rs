@@ -19,7 +19,11 @@ static CURRENT: AtomicUsize = AtomicUsize::new(0);
 /// Traductions des noms/descriptions de services : code de langue -> ("nomdeservice.display|description" -> texte).
 static SERVICE_TEXTS: OnceLock<HashMap<String, HashMap<String, String>>> = OnceLock::new();
 
-const BUILTIN: [&str; 2] = [include_str!("../locales/fr.json"), include_str!("../locales/en.json")];
+const BUILTIN: [&str; 3] = [
+    include_str!("../locales/fr.json"),
+    include_str!("../locales/en.json"),
+    include_str!("../locales/de.json"),
+];
 
 fn parse(text: &str) -> Option<Lang> {
     let mut map: HashMap<String, String> = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
@@ -103,8 +107,24 @@ fn system_code() -> Option<String> {
     Some(s.split(['-', '_']).next()?.to_lowercase())
 }
 
-/// Charge les langues et choisit la langue courante : celle enregistrée, sinon celle de Windows, sinon l'anglais.
-pub fn init(saved: Option<&str>) {
+/// Langue « Auto » : celle demandée (RustyFiles), sinon celle de Windows, sinon l'anglais.
+fn auto_pick(langs: &[Lang], auto: Option<&str>) -> usize {
+    let find = |code: &str| langs.iter().position(|l| l.code == code);
+    auto.and_then(|c| find(c))
+        .or_else(|| system_code().and_then(|c| find(&c)))
+        .or_else(|| find("en"))
+        .unwrap_or(0)
+}
+
+/// Repasse en mode « Auto » sans redémarrer.
+pub fn use_auto(auto: Option<&str>) {
+    if let Some(l) = LANGS.get() {
+        CURRENT.store(auto_pick(l, auto), Ordering::Relaxed);
+    }
+}
+
+/// Charge les langues et choisit la langue courante : celle enregistrée, sinon « Auto ».
+pub fn init(saved: Option<&str>, auto: Option<&str>) {
     let mut langs: Vec<Lang> = BUILTIN.iter().filter_map(|t| parse(t)).collect();
 
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("locales"))) {
@@ -127,12 +147,9 @@ pub fn init(saved: Option<&str>) {
 
     SERVICE_TEXTS.get_or_init(load_service_texts);
 
-    let find = |code: &str| langs.iter().position(|l| l.code == code);
     let pick = saved
-        .and_then(|c| find(c))
-        .or_else(|| system_code().and_then(|c| find(&c)))
-        .or_else(|| find("en"))
-        .unwrap_or(0);
+        .and_then(|c| langs.iter().position(|l| l.code == c))
+        .unwrap_or_else(|| auto_pick(&langs, auto));
     CURRENT.store(pick, Ordering::Relaxed);
     let _ = LANGS.set(langs);
 }

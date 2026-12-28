@@ -91,7 +91,11 @@ mod app {
     }
 
     fn load_icon(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
-        let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+        let mut img = image::load_from_memory(bytes).ok()?.into_rgba8();
+        // Les grandes images (ex. 1600 px) sont réduites : affichées à 20 px elles seraient crénelées.
+        if img.width() > 64 || img.height() > 64 {
+            img = image::imageops::resize(&img, 64, 64, image::imageops::FilterType::Lanczos3);
+        }
         let (w, h) = img.dimensions();
         let ci = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
         Some(ctx.load_texture(name, ci, egui::TextureOptions::LINEAR))
@@ -104,6 +108,8 @@ mod app {
         uac: Option<egui::TextureHandle>,
         copy: Option<egui::TextureHandle>,
         more: Option<egui::TextureHandle>,
+        settings: Option<egui::TextureHandle>,
+        logo: Option<egui::TextureHandle>,
     }
 
     impl Icons {
@@ -114,6 +120,8 @@ mod app {
                 uac: load_icon(ctx, "uac", include_bytes!("../icon/uac.png")),
                 copy: load_icon(ctx, "copy", include_bytes!("../icon/copy.png")),
                 more: load_icon(ctx, "more", include_bytes!("../icon/more-info.png")),
+                settings: load_icon(ctx, "settings", include_bytes!("../icon/settings.png")),
+                logo: load_icon(ctx, "logo", include_bytes!("../icon/icon.png")),
             }
         }
     }
@@ -123,6 +131,73 @@ mod app {
         All,
         WindowsOnly,
         ThirdPartyOnly,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Page {
+        Services,
+        Settings,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SettingsTab {
+        Language,
+        About,
+        Coffee,
+    }
+
+    const LICENSE_TEXT: &str = include_str!(concat!(env!("OUT_DIR"), "/license.txt"));
+    const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
+    const CONTACT_MAIL: &str = "corexinstitut@outlook.fr";
+    const KOFI_URL: &str = "https://ko-fi.com/glitocorex";
+
+    fn lang_code(s: &str) -> Option<String> {
+        let c = s.trim().split(['-', '_']).next()?.to_lowercase();
+        if c.is_empty() {
+            None
+        } else {
+            Some(c)
+        }
+    }
+
+    /// Langue demandée par RustyFiles : argument `--lang xx` au lancement, sinon `look.json`
+    /// (clé `lang`, `language` ou `locale`) à côté de l'exe ou dans le dossier parent.
+    fn auto_lang() -> Option<String> {
+        let mut args = std::env::args().skip(1);
+        while let Some(a) = args.next() {
+            if let Some(v) = a.strip_prefix("--lang=") {
+                return lang_code(v);
+            }
+            if a == "--lang" {
+                return args.next().and_then(|v| lang_code(&v));
+            }
+        }
+        let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        for dir in [Some(exe_dir.clone()), exe_dir.parent().map(|p| p.to_path_buf())].into_iter().flatten() {
+            let Ok(txt) = std::fs::read_to_string(dir.join("look.json")) else { continue };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(txt.trim_start_matches('\u{feff}')) else { continue };
+            for k in ["lang", "language", "locale"] {
+                if let Some(s) = v.get(k).and_then(|x| x.as_str()) {
+                    return lang_code(s);
+                }
+            }
+        }
+        None
+    }
+
+    /// Première ligne non vide du fichier LICENSE embarqué (le nom de la licence).
+    fn license_name() -> Option<&'static str> {
+        LICENSE_TEXT.lines().map(str::trim).find(|l| !l.is_empty())
+    }
+
+    /// Entrée du volet de navigation des paramètres (même rendu que les onglets des propriétés).
+    fn nav_item(ui: &mut egui::Ui, cur: &mut SettingsTab, tab: SettingsTab, text: &str) {
+        let r = ui
+            .add_sized([ui.available_width(), 30.0], egui::SelectableLabel::new(*cur == tab, text))
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if r.clicked() {
+            *cur = tab;
+        }
     }
 
     /// Réglages enregistrés dans %APPDATA%\HyperServices\settings.ini.
@@ -143,7 +218,10 @@ mod app {
                 for line in txt.lines() {
                     match line.trim().split_once('=') {
                         Some(("confirm_disable", v)) => st.confirm_disable = v.trim() != "false",
-                        Some(("language", v)) => st.language = Some(v.trim().to_string()),
+                        Some(("language", v)) => {
+                            let v = v.trim();
+                            st.language = if v.is_empty() || v == "auto" { None } else { Some(v.to_string()) };
+                        }
                         _ => {}
                     }
                 }
@@ -157,9 +235,7 @@ mod app {
                     let _ = std::fs::create_dir_all(dir);
                 }
                 let mut txt = format!("confirm_disable={}\r\n", self.confirm_disable);
-                if let Some(l) = &self.language {
-                    txt.push_str(&format!("language={l}\r\n"));
-                }
+                txt.push_str(&format!("language={}\r\n", self.language.as_deref().unwrap_or("auto")));
                 let _ = std::fs::write(p, txt);
             }
         }
@@ -260,6 +336,8 @@ mod app {
         icons: Icons,
         scope: Scope,
         settings: Settings,
+        page: Page,
+        settings_tab: SettingsTab,
         confirm: Option<Confirm>,
         tx: Sender<Msg>,
         rx: Receiver<Msg>,
@@ -271,7 +349,7 @@ mod app {
     impl App {
         pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
             let settings = Settings::load();
-            i18n::init(settings.language.as_deref());
+            i18n::init(settings.language.as_deref(), auto_lang().as_deref());
             scm::set_ui_language(&i18n::windows_tag());
             // Texte non sélectionnable : un clic sur un libellé sélectionne la ligne du service.
             cc.egui_ctx.style_mut(|s| s.interaction.selectable_labels = false);
@@ -291,6 +369,8 @@ mod app {
                 icons: Icons::load(&cc.egui_ctx),
                 scope: Scope::All,
                 settings,
+                page: Page::Services,
+                settings_tab: SettingsTab::Language,
                 confirm: None,
                 tx: tx.clone(),
                 rx,
@@ -310,6 +390,125 @@ mod app {
                 }
             });
             app
+        }
+
+        /// Page Paramètres : remplace toute l'interface (la liste garde son état en mémoire).
+        fn show_settings(&mut self, ctx: &egui::Context) {
+            // None = rien ; Some(None) = Auto ; Some(Some(code)) = langue imposée.
+            let mut lang_pick: Option<Option<String>> = None;
+
+            egui::TopBottomPanel::top("settings_top").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(format!("←  {}", tr("settings.back")))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.page = Page::Services;
+                    }
+                    ui.separator();
+                    ui.heading(tr("settings.title"));
+                });
+            });
+
+            egui::SidePanel::left("settings_nav").resizable(false).exact_width(210.0).show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                ui.add_space(6.0);
+                nav_item(ui, &mut self.settings_tab, SettingsTab::Language, tr("settings.nav.language"));
+                nav_item(ui, &mut self.settings_tab, SettingsTab::About, tr("settings.nav.about"));
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.add_space(6.0);
+                    nav_item(ui, &mut self.settings_tab, SettingsTab::Coffee, tr("settings.nav.coffee"));
+                    ui.separator();
+                });
+            });
+
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                match self.settings_tab {
+                    SettingsTab::Language => {
+                        ui.heading(tr("settings.nav.language"));
+                        ui.label(tr("settings.lang.help"));
+                        ui.add_space(6.0);
+                        if ui.radio(self.settings.language.is_none(), tr("settings.lang.auto")).clicked() {
+                            lang_pick = Some(None);
+                        }
+                        for (code, name) in i18n::languages() {
+                            if ui.radio(self.settings.language.as_deref() == Some(code), name).clicked() {
+                                lang_pick = Some(Some(code.to_string()));
+                            }
+                        }
+                        ui.add_space(6.0);
+                        ui.small(tr("settings.lang.add"));
+                    }
+                    SettingsTab::About => {
+                        ui.horizontal(|ui| {
+                            if let Some(t) = &self.icons.logo {
+                                ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(64.0, 64.0)));
+                            }
+                            ui.vertical(|ui| {
+                                ui.heading("HyperServices");
+                                ui.label(trf("about.version", &[("version", env!("CARGO_PKG_VERSION"))]));
+                            });
+                        });
+                        ui.separator();
+                        let issues = format!("{REPO_URL}/issues");
+                        egui::Grid::new("about_grid").num_columns(2).spacing([20.0, 12.0]).show(ui, |ui| {
+                            ui.label(tr("about.contact"));
+                            ui.hyperlink_to(CONTACT_MAIL, format!("mailto:{CONTACT_MAIL}"));
+                            ui.end_row();
+                            ui.label(tr("about.github"));
+                            ui.hyperlink_to(REPO_URL, REPO_URL);
+                            ui.end_row();
+                            ui.label(tr("about.report_bug"));
+                            ui.hyperlink_to(&issues, &issues);
+                            ui.end_row();
+                            ui.label(tr("about.license"));
+                            ui.label(license_name().unwrap_or(tr("about.license_none")));
+                            ui.end_row();
+                        });
+                        if license_name().is_some() {
+                            egui::CollapsingHeader::new(tr("about.license_full")).show(ui, |ui| {
+                                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                                    ui.label(LICENSE_TEXT);
+                                });
+                            });
+                        }
+                    }
+                    SettingsTab::Coffee => {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(30.0);
+                            ui.label(egui::RichText::new("☕").size(64.0));
+                            ui.heading(tr("coffee.title"));
+                            ui.label(tr("coffee.text"));
+                            ui.add_space(8.0);
+                            if ui
+                                .add(egui::Button::new(tr("coffee.button")).min_size(egui::vec2(160.0, 32.0)))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                ctx.open_url(egui::OpenUrl::new_tab(KOFI_URL));
+                            }
+                        });
+                    }
+                }
+            });
+
+            if let Some(pick) = lang_pick {
+                let ok = match &pick {
+                    Some(code) => i18n::set_language(code),
+                    None => {
+                        i18n::use_auto(auto_lang().as_deref());
+                        true
+                    }
+                };
+                if ok {
+                    scm::set_ui_language(&i18n::windows_tag());
+                    self.settings.language = pick;
+                    self.settings.save();
+                    self.reload();
+                }
+            }
         }
 
         fn reload(&mut self) {
@@ -1135,14 +1334,24 @@ mod app {
                 self.rebuild_view();
             }
 
+            if self.page == Page::Settings {
+                self.show_settings(ctx);
+                let mut action: Option<(String, Action)> = None;
+                self.show_props(ctx, &mut action);
+                if let Some((n, a)) = action {
+                    self.run(n, a);
+                }
+                return;
+            }
+
             let mut action: Option<(String, Action)> = None;
             let mut do_reload = false;
+            let mut open_settings = false;
             let mut do_export = false;
             let mut do_admin = false;
             let mut open_props: Option<String> = None;
             let mut filter_changed = false;
             let mut scope_changed = false;
-            let mut lang_pick: Option<String> = None;
             let mut do_export_texts = false;
 
             let sel: Option<ServiceInfo> = self
@@ -1170,6 +1379,9 @@ mod app {
                         filter_changed = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(ui, self.icons.settings.as_ref(), "⚙", tr("settings.open")).clicked() {
+                            open_settings = true;
+                        }
                         let scope = &mut self.scope;
                         let settings = &mut self.settings;
                         let menu = |ui: &mut egui::Ui| {
@@ -1185,12 +1397,6 @@ mod app {
                                 scope_changed = true;
                             }
                             ui.separator();
-                            ui.label(egui::RichText::new(tr("menu.language")).strong());
-                            for (code, name) in i18n::languages() {
-                                if ui.radio(i18n::current_code() == code, name).clicked() {
-                                    lang_pick = Some(code.to_string());
-                                }
-                            }
                             if ui.button(tr("menu.export_texts")).clicked() {
                                 do_export_texts = true;
                             }
@@ -1373,13 +1579,8 @@ mod app {
                 self.open_props(n);
             }
             self.show_props(ctx, &mut action);
-            if let Some(code) = lang_pick {
-                if i18n::set_language(&code) {
-                    scm::set_ui_language(&i18n::windows_tag());
-                    self.settings.language = Some(code);
-                    self.settings.save();
-                    self.reload();
-                }
+            if open_settings {
+                self.page = Page::Settings;
             }
             if filter_changed || scope_changed {
                 self.dirty = true;

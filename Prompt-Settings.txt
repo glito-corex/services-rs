@@ -1,0 +1,46 @@
+Ajoute une page Paramètres à HyperServices.
+
+OUTILS :
+- Utilise Desktop Commander pour tout : lire et modifier les fichiers, lancer les commandes dans le terminal, build
+- Ne me demande pas de copier-coller du code ou du contenu de fichier, va le chercher toi-même avec Desktop Commander
+- Regarde d'abord comment l'interface actuelle est faite : même style, mêmes couleurs, même police, mêmes icônes en trait gris. La page Paramètres doit avoir l'air de faire partie de la même app, pas d'un truc collé par-dessus
+- Si une commande échoue, lis l'erreur, corrige et réessaie avant de me demander
+
+1. L'ACCÈS
+- Ajoute une icône engrenage en haut à droite de la fenêtre principale, dans le même style que les icônes actualiser / export / UAC en haut à gauche
+- Au clic, toute l'interface bascule sur la page Paramètres : la liste des services disparaît, remplacée par la page paramètres. Pas une popup, pas un onglet dans le panneau de détail du service
+- Un bouton retour bien visible en haut à gauche de la page Paramètres pour revenir à la liste des services, dans l'état où on l'a laissée (recherche, filtre, service sélectionné, position de scroll : rien ne doit être perdu)
+
+2. LA MISE EN PAGE
+- Un volet de navigation à gauche, avec dans cet ordre :
+  - Langue
+  - Infos
+  - Payer un café, en bas du volet, séparé des autres
+- Le contenu de l'item sélectionné s'affiche à droite du volet
+- L'item sélectionné doit se voir clairement, comme les onglets actuels de l'app
+
+3. LANGUE
+- Choix : Auto (suit RustyFiles), English, Français, Deutsch
+- Auto est le choix par défaut : la langue vient de look.json / de l'argument --lang que RustyFiles passe au lancement
+- Si l'utilisateur choisit une langue en dur, elle écrase celle de RustyFiles
+- Le changement s'applique tout de suite, sans redémarrer l'app, y compris sur la page Paramètres elle-même
+- Les traductions vivent dans un dossier local/ à côté de l'exe : en.json, fr.json, de.json. Si un fichier de langue est ajouté dans local/, il apparaît dans la liste tout seul, sans recompiler. Si une clé manque dans une langue, on retombe sur l'anglais pour cette clé
+- Le choix de langue est sauvegardé dans les réglages de l'app, hors du dossier du plugin, dans %APPDATA%\HyperServices, parce qu'une mise à jour du plugin remplace son dossier
+
+4. INFOS
+- En haut : le logo de l'app, le nom HyperServices et le numéro de version lu depuis le Cargo.toml, pas écrit en dur dans le code
+- Le mail de contact : corexinstitut@outlook.fr, cliquable, ouvre le client mail
+- Le lien GitHub du repo du plugin, cliquable, ouvre le navigateur. Trouve l'URL du repo tout seul avec git remote, ne l'invente pas
+- Un lien Signaler un bug qui ouvre la page Issues du repo GitHub
+- La licence du projet, lue depuis le fichier LICENSE du repo
+
+5. PAYER UN CAFÉ
+- Une petite page simple : une icône café, un texte court qui dit que l'app est gratuite et open source et qu'un café aide à continuer, et un bouton qui ouvre https://ko-fi.com/glitocorex dans le navigateur
+- Aucun popup, aucune relance au lancement, aucune fonction bloquée : c'est juste un lien dans les paramètres, rien d'autre
+
+6. RÈGLES À NE PAS CASSER
+- La page Paramètres suit look.json comme le reste de l'app : thème, accent, police, matériau de fenêtre. Si le thème change pendant que la page est ouverte, elle suit
+- Aucun texte en dur dans l'interface : tout passe par les fichiers de langue de local/, y compris les libellés de cette page
+- Ne touche pas au comportement de la liste des services, des filtres ni du panneau de détail
+
+À la fin, build en release, lance l'app, et dis-moi ce que tu as testé : ouverture des paramètres, retour à la liste sans perdre l'état, changement de langue en direct, et les liens qui s'ouvrent.
