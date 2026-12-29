@@ -16,9 +16,6 @@ struct Lang {
 
 static LANGS: OnceLock<Vec<Lang>> = OnceLock::new();
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
-/// Traductions des noms/descriptions de services : code de langue -> ("nomdeservice.display|description" -> texte).
-static SERVICE_TEXTS: OnceLock<HashMap<String, HashMap<String, String>>> = OnceLock::new();
-
 const BUILTIN: [&str; 3] = [
     include_str!("../locales/fr.json"),
     include_str!("../locales/en.json"),
@@ -30,45 +27,6 @@ fn parse(text: &str) -> Option<Lang> {
     let code = map.remove("_language_code")?;
     let name = map.remove("_language_name")?;
     Some(Lang { code, name, map })
-}
-
-/// Lit `locales/services.<code>.json` (à côté de l'exe) : clés plates `"nomduservice.display"` / `"nomduservice.description"`.
-fn load_service_texts() -> HashMap<String, HashMap<String, String>> {
-    let mut all = HashMap::new();
-    let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("locales"))) else {
-        return all;
-    };
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = e.path();
-        let Some(stem) = path.file_stem().and_then(|x| x.to_str()) else { continue };
-        let Some(code) = stem.strip_prefix("services.") else { continue };
-        if path.extension().map_or(true, |x| x != "json") {
-            continue;
-        }
-        let Some(text) = std::fs::read_to_string(&path).ok() else { continue };
-        let Ok(map) = serde_json::from_str::<HashMap<String, String>>(text.trim_start_matches('\u{feff}')) else { continue };
-        let map = map
-            .into_iter()
-            .filter(|(k, _)| !k.starts_with('_'))
-            .map(|(k, v)| (k.to_lowercase(), v))
-            .collect();
-        all.insert(code.to_lowercase(), map);
-    }
-    all
-}
-
-/// Texte traduit (fichier `services.<langue>.json`) pour le nom ou la description d'un service.
-pub fn service_text(name: &str, field: &str) -> Option<&'static str> {
-    let map = SERVICE_TEXTS.get()?.get(current_code())?;
-    let lname = name.to_lowercase();
-    let mut v = map.get(&format!("{lname}.{field}"));
-    if v.is_none() {
-        // Services utilisateur : "CaptureService_1e1aff" -> modèle "captureservice".
-        if let Some(t) = crate::scm::template_name(&lname) {
-            v = map.get(&format!("{t}.{field}"));
-        }
-    }
-    v.map(|s| s.as_str())
 }
 
 /// Étiquette de langue Windows (BCP 47) correspondant à la langue de l'application.
@@ -144,8 +102,6 @@ pub fn init(saved: Option<&str>, auto: Option<&str>) {
             }
         }
     }
-
-    SERVICE_TEXTS.get_or_init(load_service_texts);
 
     let pick = saved
         .and_then(|c| langs.iter().position(|l| l.code == c))

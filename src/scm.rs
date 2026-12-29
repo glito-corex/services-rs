@@ -311,7 +311,7 @@ fn build(scm: Option<&Sc>, r: &Raw) -> ServiceInfo {
             }
         }
     }
-    localize(&r.name, &mut info.display, &mut info.description);
+    localize(&r.name, &mut info.display);
     info.display_lc = info.display.to_lowercase();
     info.key = format!("{} {} {}", info.display_lc, info.name.to_lowercase(), info.description.to_lowercase());
     info
@@ -586,7 +586,7 @@ pub fn load_props(name: &str) -> Result<Props, String> {
             let d = &*(b.as_ptr() as *const SERVICE_DESCRIPTIONW);
             p.description = resolve_indirect(&wstr(d.lpDescription));
         }
-        localize(name, &mut p.display, &mut p.description);
+        localize(name, &mut p.display);
         let mut delayed = false;
         if let Some(b) = query2(&h, SERVICE_CONFIG_DELAYED_AUTO_START_INFO) {
             let d = &*(b.as_ptr() as *const SERVICE_DELAYED_AUTO_START_INFO);
@@ -1108,8 +1108,8 @@ fn apply_thread_ui_language() {
     unsafe { SetThreadPreferredUILanguages(0x8, buf.as_ptr(), &mut count) };
 }
 
-/// Nom et description affichés : ressource Windows dans la langue choisie si elle existe, puis fichier de traduction.
-fn localize(name: &str, display: &mut String, description: &mut String) {
+/// Nom affiché : ressource Windows dans la langue choisie si elle existe (la description est déjà lue dans cette langue).
+fn localize(name: &str, display: &mut String) {
     if let Some(raw) = reg_value(&format!("SYSTEM\\CurrentControlSet\\Services\\{name}"), "DisplayName") {
         if raw.starts_with('@') {
             let r = resolve_indirect(&raw);
@@ -1117,12 +1117,6 @@ fn localize(name: &str, display: &mut String, description: &mut String) {
                 *display = r;
             }
         }
-    }
-    if let Some(t) = crate::i18n::service_text(name, "display") {
-        *display = t.to_string();
-    }
-    if let Some(t) = crate::i18n::service_text(name, "description") {
-        *description = t.to_string();
     }
 }
 

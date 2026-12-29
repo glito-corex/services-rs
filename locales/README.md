@@ -43,28 +43,5 @@ Les deux premières entrées décrivent la langue / the first two entries descri
 
 ## Noms et descriptions des services / Service names and descriptions
 
-Ces textes viennent de Windows, pas de l'application. HyperServices les affiche de deux façons :
-These texts come from Windows, not from the app. HyperServices shows them in two ways:
-
-1. **Automatique / Automatic** : quand Windows possède les ressources de la langue choisie (ex. `en-US`), le nom et la
-   description sont lus dans cette langue. / When Windows has the chosen language's resources, they are read in that language.
-2. **Fichier de traduction / Translation file** `locales/services.<code>.json` (à côté de l'exe / next to the exe) :
-   il remplace le texte de Windows, service par service. / It overrides Windows' text, service by service.
-
-Format fixe, plat / fixed flat format (clé en minuscules / lowercase key = nom interne du service + `.display` ou `.description`) :
-
-```json
-{
-  "_language_code": "en",
-  "_language_name": "English",
-  "audiosrv.display": "Windows Audio",
-  "audiosrv.description": "Manages audio for Windows-based programs."
-}
-```
-
-**Procédure / Steps** : menu ⋮ → « Exporter les textes des services (traduction)… » → donner le fichier à ChatGPT avec le
-prompt ci-dessous → enregistrer le résultat sous `locales/services.<code cible>.json` → relancer l'application.
-
-> Translate the VALUES of the attached JSON file into <LANGUAGE>. Return ONLY the JSON file: same keys, same order, flat
-> object, no nesting. Never modify a key. Keep product names (Windows, Microsoft, Bluetooth, …) as they are. Set
-> `_language_code` to "<code>" and `_language_name` to the language name written in that language.
+Ces textes viennent de Windows, pas de ces fichiers : ils s'affichent dans la langue de Windows (ou de la langue choisie si Windows la possède).
+These texts come from Windows, not from these files: they follow Windows' language (or the chosen language if Windows has it).
