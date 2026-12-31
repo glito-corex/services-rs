@@ -25,6 +25,7 @@ mod app {
         PropsLoaded(String, Result<(scm::Props, Vec<scm::DepNode>, Vec<scm::DepNode>), String>),
         Applied { res: Result<(), String>, close: bool },
         SigLoaded(String, Result<Vec<(String, String)>, String>),
+        Look(Look),
     }
 
     /// Fenêtre « Propriétés de … » d'un service.
@@ -142,6 +143,7 @@ mod app {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SettingsTab {
         Language,
+        Appearance,
         About,
         Coffee,
     }
@@ -150,6 +152,85 @@ mod app {
     const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
     const CONTACT_MAIL: &str = "corexinstitut@outlook.fr";
     const KOFI_URL: &str = "https://ko-fi.com/glitocorex";
+
+    /// Apparence choisie dans les paramètres.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Appearance {
+        Auto,
+        Dark,
+        Light,
+    }
+
+    impl Appearance {
+        fn code(self) -> &'static str {
+            match self {
+                Appearance::Auto => "auto",
+                Appearance::Dark => "dark",
+                Appearance::Light => "light",
+            }
+        }
+
+        fn from_code(s: &str) -> Self {
+            match s {
+                "dark" => Appearance::Dark,
+                "light" => Appearance::Light,
+                _ => Appearance::Auto,
+            }
+        }
+    }
+
+    /// Instantané de look.json (version 1) écrit par RustyFiles ; les clés inconnues sont ignorées.
+    #[derive(Clone, PartialEq)]
+    struct Look {
+        theme: String,
+        language: Option<String>,
+        font: Option<String>,
+        text_percent: u32,
+        colors: HashMap<String, [u8; 4]>,
+    }
+
+    fn parse_hex(s: &str) -> Option<[u8; 4]> {
+        let h = s.trim().strip_prefix('#')?;
+        let v = |i: usize| u8::from_str_radix(h.get(i..i + 2)?, 16).ok();
+        match h.len() {
+            6 => Some([v(0)?, v(2)?, v(4)?, 255]),
+            8 => Some([v(0)?, v(2)?, v(4)?, v(6)?]),
+            _ => None,
+        }
+    }
+
+    /// Chemin de look.json : `RUSTYFILES_LOOK`, sinon deux dossiers au-dessus du dossier de l'exe.
+    fn look_path() -> Option<std::path::PathBuf> {
+        if let Some(p) = std::env::var_os("RUSTYFILES_LOOK") {
+            return Some(std::path::PathBuf::from(p));
+        }
+        let exe = std::env::current_exe().ok()?;
+        Some(exe.ancestors().nth(3)?.join("look.json"))
+    }
+
+    fn read_look() -> Option<Look> {
+        let txt = std::fs::read_to_string(look_path()?).ok()?;
+        let v: serde_json::Value = serde_json::from_str(txt.trim_start_matches('\u{feff}')).ok()?;
+        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
+        let mut colors = HashMap::new();
+        if let Some(o) = v.get("colors").and_then(|c| c.as_object()) {
+            for (k, c) in o {
+                if let Some(rgba) = c.as_str().and_then(parse_hex) {
+                    colors.insert(k.clone(), rgba);
+                }
+            }
+        }
+        if let Some(a) = s("accent").as_deref().and_then(parse_hex) {
+            colors.entry("accent".to_string()).or_insert(a);
+        }
+        Some(Look {
+            theme: s("theme").unwrap_or_else(|| "dark".to_string()),
+            language: s("language"),
+            font: s("font"),
+            text_percent: v.get("text_percent").and_then(|x| x.as_u64()).map_or(100, |n| n.clamp(50, 200) as u32),
+            colors,
+        })
+    }
 
     fn lang_code(s: &str) -> Option<String> {
         let c = s.trim().split(['-', '_']).next()?.to_lowercase();
@@ -160,29 +241,168 @@ mod app {
         }
     }
 
-    /// Langue demandée par RustyFiles : argument `--lang xx` au lancement, sinon `look.json`
-    /// (clé `lang`, `language` ou `locale`) à côté de l'exe ou dans le dossier parent.
-    fn auto_lang() -> Option<String> {
+    /// Langue passée par RustyFiles : `--lang xx` (sauf `system`), sinon la langue de look.json.
+    fn auto_code(look: Option<&Look>) -> Option<String> {
         let mut args = std::env::args().skip(1);
         while let Some(a) = args.next() {
-            if let Some(v) = a.strip_prefix("--lang=") {
-                return lang_code(v);
-            }
-            if a == "--lang" {
-                return args.next().and_then(|v| lang_code(&v));
-            }
-        }
-        let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-        for dir in [Some(exe_dir.clone()), exe_dir.parent().map(|p| p.to_path_buf())].into_iter().flatten() {
-            let Ok(txt) = std::fs::read_to_string(dir.join("look.json")) else { continue };
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(txt.trim_start_matches('\u{feff}')) else { continue };
-            for k in ["lang", "language", "locale"] {
-                if let Some(s) = v.get(k).and_then(|x| x.as_str()) {
-                    return lang_code(s);
+            let v = if let Some(v) = a.strip_prefix("--lang=") {
+                Some(v.to_string())
+            } else if a == "--lang" {
+                args.next()
+            } else {
+                None
+            };
+            if let Some(v) = v {
+                if let Some(code) = lang_code(&v).filter(|c| c != "system") {
+                    return Some(code);
                 }
+                break;
             }
         }
-        None
+        look.and_then(|l| l.language.as_deref()).and_then(lang_code)
+    }
+
+    /// Thème demandé au lancement par `--theme` (system, light, dark, black), pour quand look.json est absent.
+    fn launch_theme() -> egui::ThemePreference {
+        let mut args = std::env::args().skip(1);
+        while let Some(a) = args.next() {
+            let v = if let Some(v) = a.strip_prefix("--theme=") {
+                Some(v.to_string())
+            } else if a == "--theme" {
+                args.next()
+            } else {
+                None
+            };
+            if let Some(v) = v {
+                return match v.as_str() {
+                    "light" => egui::ThemePreference::Light,
+                    "dark" | "black" => egui::ThemePreference::Dark,
+                    _ => egui::ThemePreference::System,
+                };
+            }
+        }
+        egui::ThemePreference::System
+    }
+
+    /// Superpose `top` (avec sa transparence) sur `base` : donne une couleur opaque.
+    fn over(base: [u8; 4], top: [u8; 4]) -> [u8; 4] {
+        let a = top[3] as f32 / 255.0;
+        let m = |b: u8, t: u8| (b as f32 * (1.0 - a) + t as f32 * a).round() as u8;
+        [m(base[0], top[0]), m(base[1], top[1]), m(base[2], top[2]), 255]
+    }
+
+    fn col(c: [u8; 4]) -> egui::Color32 {
+        egui::Color32::from_rgb(c[0], c[1], c[2])
+    }
+
+    /// Octets de la police `name`, d'après le registre des polices de Windows.
+    fn system_font(name: &str) -> Option<Vec<u8>> {
+        let key = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts";
+        let base = name.trim();
+        let mut tries = vec![format!("{base} (TrueType)")];
+        for suffix in [" Text", " Display", " Small"] {
+            if let Some(b) = base.strip_suffix(suffix) {
+                tries.push(format!("{b} (TrueType)"));
+            }
+        }
+        let file = tries.iter().find_map(|v| scm::reg_value(key, v))?;
+        let path = std::path::Path::new(&file);
+        let full = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::path::PathBuf::from(std::env::var_os("SystemRoot")?).join("Fonts").join(path)
+        };
+        let bytes = std::fs::read(full).ok()?;
+        // egui s'arrête sur une police illisible : on la vérifie d'abord.
+        if bytes.len() > 40_000_000 || ab_glyph::FontVec::try_from_vec(bytes.clone()).is_err() {
+            return None;
+        }
+        Some(bytes)
+    }
+
+    /// Applique l'apparence : celle de RustyFiles (look.json) en mode Auto, sinon le thème imposé.
+    fn apply_look(ctx: &egui::Context, look: Option<&Look>, mode: Appearance, launch: egui::ThemePreference) {
+        use egui::{Stroke, Theme, ThemePreference};
+        let follow_look = if mode == Appearance::Auto { look } else { None };
+        let pref = match (mode, look) {
+            (Appearance::Dark, _) => ThemePreference::Dark,
+            (Appearance::Light, _) => ThemePreference::Light,
+            (Appearance::Auto, Some(l)) if l.theme == "light" => ThemePreference::Light,
+            (Appearance::Auto, Some(_)) => ThemePreference::Dark,
+            (Appearance::Auto, None) => launch,
+        };
+        ctx.set_theme(pref);
+
+        // Base : thème egui par défaut, texte non sélectionnable (un clic sur un libellé sélectionne la ligne).
+        let defaults = egui::Style::default();
+        let pct = follow_look.map_or(100, |l| l.text_percent) as f32 / 100.0;
+        for th in [Theme::Dark, Theme::Light] {
+            ctx.style_mut_of(th, |s| {
+                s.visuals = if th == Theme::Dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+                s.interaction.selectable_labels = false;
+                for (ts, base) in &defaults.text_styles {
+                    if let Some(f) = s.text_styles.get_mut(ts) {
+                        f.size = base.size * pct;
+                    }
+                }
+            });
+        }
+
+        // Police.
+        let mut defs = egui::FontDefinitions::default();
+        if let Some(bytes) = follow_look.and_then(|l| l.font.as_deref()).and_then(system_font) {
+            defs.font_data.insert("rf-look".to_string(), egui::FontData::from_owned(bytes).into());
+            defs.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "rf-look".to_string());
+        }
+        ctx.set_fonts(defs);
+
+        // Couleurs de RustyFiles (superposées sur un fond uni : le verre n'est pas reproduit).
+        let Some(l) = follow_look else { return };
+        let th = if l.theme == "light" { Theme::Light } else { Theme::Dark };
+        let base = match l.theme.as_str() {
+            "light" => [243, 243, 243, 255],
+            "black" => [0, 0, 0, 255],
+            _ => [28, 28, 28, 255],
+        };
+        let c = |k: &str| l.colors.get(k).copied();
+        let win = c("window").map_or(base, |w| over(base, w));
+        let content = c("content").map_or(win, |w| over(win, w));
+        let card = c("card").map_or(content, |w| over(content, w));
+        let plain = if th == Theme::Light { [0, 0, 0, 255] } else { [255, 255, 255, 255] };
+        let text = c("text").map_or(plain, |t| over(content, t));
+        let border = c("border").map_or(card, |t| over(content, t));
+        let divider = c("divider").map_or(border, |t| over(content, t));
+        let accent = c("accent").map_or([41, 128, 255, 255], |t| over(content, t));
+        let hover = c("hover").map_or(card, |t| over(card, t));
+        let pressed = c("pressed").map_or(card, |t| over(card, t));
+        let selection = c("selection").map_or(card, |t| over(content, t));
+        let danger = c("danger").map_or([255, 99, 99, 255], |t| over(content, t));
+        ctx.style_mut_of(th, |s| {
+            let v = &mut s.visuals;
+            v.panel_fill = col(content);
+            v.window_fill = col(card);
+            v.extreme_bg_color = col(card);
+            v.faint_bg_color = col(over(content, [text[0], text[1], text[2], 14]));
+            v.window_stroke = Stroke::new(1.0_f32, col(border));
+            v.hyperlink_color = col(accent);
+            v.error_fg_color = col(danger);
+            v.selection.bg_fill = col(selection);
+            v.selection.stroke = Stroke::new(1.0_f32, col(accent));
+            v.widgets.noninteractive.bg_fill = col(content);
+            v.widgets.noninteractive.weak_bg_fill = col(content);
+            v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, col(divider));
+            v.widgets.noninteractive.fg_stroke.color = col(text);
+            for (w, fill, stroke) in [
+                (&mut v.widgets.inactive, card, border),
+                (&mut v.widgets.hovered, hover, border),
+                (&mut v.widgets.active, pressed, accent),
+            ] {
+                w.bg_fill = col(fill);
+                w.weak_bg_fill = col(fill);
+                w.bg_stroke = Stroke::new(1.0_f32, col(stroke));
+                w.fg_stroke.color = col(text);
+            }
+        });
     }
 
     /// Première ligne non vide du fichier LICENSE embarqué (le nom de la licence).
@@ -204,6 +424,7 @@ mod app {
     struct Settings {
         confirm_disable: bool,
         language: Option<String>,
+        appearance: Appearance,
     }
 
     impl Settings {
@@ -213,11 +434,12 @@ mod app {
         }
 
         fn load() -> Self {
-            let mut st = Settings { confirm_disable: true, language: None };
+            let mut st = Settings { confirm_disable: true, language: None, appearance: Appearance::Auto };
             if let Some(txt) = Self::path().and_then(|p| std::fs::read_to_string(p).ok()) {
                 for line in txt.lines() {
                     match line.trim().split_once('=') {
                         Some(("confirm_disable", v)) => st.confirm_disable = v.trim() != "false",
+                        Some(("appearance", v)) => st.appearance = Appearance::from_code(v.trim()),
                         Some(("language", v)) => {
                             let v = v.trim();
                             st.language = if v.is_empty() || v == "auto" { None } else { Some(v.to_string()) };
@@ -236,6 +458,7 @@ mod app {
                 }
                 let mut txt = format!("confirm_disable={}\r\n", self.confirm_disable);
                 txt.push_str(&format!("language={}\r\n", self.language.as_deref().unwrap_or("auto")));
+                txt.push_str(&format!("appearance={}\r\n", self.appearance.code()));
                 let _ = std::fs::write(p, txt);
             }
         }
@@ -338,6 +561,8 @@ mod app {
         settings: Settings,
         page: Page,
         settings_tab: SettingsTab,
+        look: Option<Look>,
+        launch_theme: egui::ThemePreference,
         confirm: Option<Confirm>,
         tx: Sender<Msg>,
         rx: Receiver<Msg>,
@@ -349,10 +574,12 @@ mod app {
     impl App {
         pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
             let settings = Settings::load();
-            i18n::init(settings.language.as_deref(), auto_lang().as_deref());
+            let look = read_look();
+            i18n::init(settings.language.as_deref(), auto_code(look.as_ref()).as_deref());
             scm::set_ui_language(&i18n::windows_tag());
-            // Texte non sélectionnable : un clic sur un libellé sélectionne la ligne du service.
-            cc.egui_ctx.style_mut(|s| s.interaction.selectable_labels = false);
+            // Apparence (RustyFiles ou thème imposé) ; texte non sélectionnable dans la liste.
+            let launch_theme = launch_theme();
+            apply_look(&cc.egui_ctx, look.as_ref(), settings.appearance, launch_theme.clone());
             let (tx, rx) = channel();
             let mut app = App {
                 services: Vec::new(),
@@ -371,12 +598,34 @@ mod app {
                 settings,
                 page: Page::Services,
                 settings_tab: SettingsTab::Language,
+                look,
+                launch_theme,
                 confirm: None,
                 tx: tx.clone(),
                 rx,
                 ctx: cc.egui_ctx.clone(),
             };
             app.reload();
+
+            // Suit look.json : le fichier est remplacé par RustyFiles quand l'apparence change.
+            let look_tx = tx.clone();
+            let look_ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let mut last: Option<std::time::SystemTime> = None;
+                loop {
+                    let m = look_path().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok());
+                    if m != last {
+                        last = m;
+                        if let Some(l) = read_look() {
+                            if look_tx.send(Msg::Look(l)).is_err() {
+                                break;
+                            }
+                            look_ctx.request_repaint();
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            });
 
             // Rafraîchissement léger des états toutes les 2 s (un seul appel système).
             let ctx = cc.egui_ctx.clone();
@@ -396,6 +645,7 @@ mod app {
         fn show_settings(&mut self, ctx: &egui::Context) {
             // None = rien ; Some(None) = Auto ; Some(Some(code)) = langue imposée.
             let mut lang_pick: Option<Option<String>> = None;
+            let mut appearance_pick: Option<Appearance> = None;
 
             egui::TopBottomPanel::top("settings_top").show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -415,6 +665,7 @@ mod app {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                 ui.add_space(6.0);
                 nav_item(ui, &mut self.settings_tab, SettingsTab::Language, tr("settings.nav.language"));
+                nav_item(ui, &mut self.settings_tab, SettingsTab::Appearance, tr("settings.nav.appearance"));
                 nav_item(ui, &mut self.settings_tab, SettingsTab::About, tr("settings.nav.about"));
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.add_space(6.0);
@@ -440,6 +691,22 @@ mod app {
                         }
                         ui.add_space(6.0);
                         ui.small(tr("settings.lang.add"));
+                    }
+                    SettingsTab::Appearance => {
+                        ui.heading(tr("settings.nav.appearance"));
+                        ui.label(tr("appearance.help"));
+                        ui.add_space(6.0);
+                        for (a, key) in [
+                            (Appearance::Auto, "appearance.auto"),
+                            (Appearance::Dark, "appearance.dark"),
+                            (Appearance::Light, "appearance.light"),
+                        ] {
+                            if ui.radio(self.settings.appearance == a, tr(key)).clicked() {
+                                appearance_pick = Some(a);
+                            }
+                        }
+                        ui.add_space(6.0);
+                        ui.small(if self.look.is_some() { tr("appearance.found") } else { tr("appearance.not_found") });
                     }
                     SettingsTab::About => {
                         ui.horizontal(|ui| {
@@ -494,11 +761,17 @@ mod app {
                 }
             });
 
+            if let Some(a) = appearance_pick {
+                self.settings.appearance = a;
+                self.settings.save();
+                apply_look(ctx, self.look.as_ref(), a, self.launch_theme.clone());
+            }
+
             if let Some(pick) = lang_pick {
                 let ok = match &pick {
                     Some(code) => i18n::set_language(code),
                     None => {
-                        i18n::use_auto(auto_lang().as_deref());
+                        i18n::use_auto(auto_code(self.look.as_ref()).as_deref());
                         true
                     }
                 };
@@ -1018,6 +1291,21 @@ mod app {
                                 self.dirty = true;
                             }
                             Err(e) => self.status = e,
+                        }
+                    }
+                    Msg::Look(l) => {
+                        if self.look.as_ref() != Some(&l) {
+                            self.look = Some(l);
+                            apply_look(&self.ctx, self.look.as_ref(), self.settings.appearance, self.launch_theme.clone());
+                            if self.settings.language.is_none() {
+                                let before = i18n::current_code();
+                                i18n::use_auto(auto_code(self.look.as_ref()).as_deref());
+                                if i18n::current_code() != before {
+                                    scm::set_ui_language(&i18n::windows_tag());
+                                    self.reload();
+                                }
+                            }
+                            self.ctx.request_repaint();
                         }
                     }
                     Msg::States(v) => {

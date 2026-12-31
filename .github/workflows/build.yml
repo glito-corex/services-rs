@@ -3,7 +3,6 @@ name: Build
 on:
   push:
     branches: [main, master]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -21,7 +20,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Compilation (release)
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Upload de l'exécutable
         uses: actions/upload-artifact@v4
@@ -29,19 +28,3 @@ jobs:
           name: hyperservices-windows-x64
           path: target/release/hyperservices.exe
           if-no-files-found: error
-
-  release:
-    # Publie l'exe dans une Release GitHub quand on pousse un tag (ex. v0.1.0)
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: hyperservices-windows-x64
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: hyperservices.exe

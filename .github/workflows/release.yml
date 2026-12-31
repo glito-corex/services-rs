@@ -1,0 +1,69 @@
+# A tag vX.Y.Z builds the release and publishes it: the zip comes from this workflow, never from somebody's PC.
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
+
+      - name: The tag is the version in Cargo.toml
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "the tag $env:GITHUB_REF_NAME is not v$v" }
+
+      - name: Build x64
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      # arm64 is published only if its build passes
+      - name: Build arm64
+        id: arm64
+        continue-on-error: true
+        run: cargo build --release --locked --target aarch64-pc-windows-msvc
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $targets = @(@{ arch = 'x64'; triple = 'x86_64-pc-windows-msvc' })
+          if ('${{ steps.arm64.outcome }}' -eq 'success') {
+            $targets += @{ arch = 'arm64'; triple = 'aarch64-pc-windows-msvc' }
+          }
+          $lines = @()
+          foreach ($t in $targets) {
+            # hyperservices.exe sits at the top level of the zip, nothing else in it
+            $zip = "dist/hyperservices-$v-$($t.arch).zip"
+            Compress-Archive -LiteralPath "target/$($t.triple)/release/hyperservices.exe" -DestinationPath $zip -Force
+            $f = Get-Item $zip
+            $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            $lines += "- $($t.arch): $($f.Name), SHA-256 $hash, $($f.Length) bytes"
+          }
+          Copy-Item icon/icon.png dist/hyperservices-256.png
+          $lines | Set-Content dist/checksums.txt
+          $lines
+
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          $notes = "Built by this repository's workflow from $env:GITHUB_REF_NAME ($env:GITHUB_SHA).`n`n" + ((Get-Content dist/checksums.txt) -join "`n")
+          $files = Get-ChildItem dist/*.zip | ForEach-Object { $_.FullName }
+          gh release create $env:GITHUB_REF_NAME --title "HyperServices $v" --notes $notes @files dist/hyperservices-256.png
+          if ($LASTEXITCODE -ne 0) { throw 'the release was not made' }

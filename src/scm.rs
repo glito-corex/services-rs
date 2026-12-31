@@ -1148,7 +1148,7 @@ pub fn template_name(name: &str) -> Option<String> {
 }
 
 /// Valeur texte (REG_SZ / REG_EXPAND_SZ, variables d'environnement développées) de HKLM\<subkey>.
-fn reg_value(subkey: &str, value: &str) -> Option<String> {
+pub fn reg_value(subkey: &str, value: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::*;
     let key = wide(subkey);
     let val = wide(value);

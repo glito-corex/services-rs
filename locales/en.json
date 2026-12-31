@@ -183,5 +183,12 @@
   "about.license_full": "Show the full license text",
   "coffee.title": "Buy me a coffee",
   "coffee.text": "HyperServices is free and open source. If it is useful to you, a coffee helps me keep improving it.",
-  "coffee.button": "Open Ko-fi"
+  "coffee.button": "Open Ko-fi",
+  "settings.nav.appearance": "Appearance",
+  "appearance.help": "“Auto” follows the RustyFiles appearance: theme, colours, accent, font and text size. The window material (glass, mica) is shown as a solid surface. A choice made here overrides RustyFiles.",
+  "appearance.auto": "Auto (follows RustyFiles)",
+  "appearance.dark": "Dark",
+  "appearance.light": "Light",
+  "appearance.found": "RustyFiles appearance file found.",
+  "appearance.not_found": "No RustyFiles appearance file found: the system theme is used."
 }

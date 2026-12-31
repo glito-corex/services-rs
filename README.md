@@ -61,6 +61,4 @@ Changing Windows service settings can affect system features, installed applicat
 
 ## License
 
-HyperServices is proprietary software. All rights are reserved. You may view the source code on GitHub, but copying, modifying, redistributing, sublicensing, or using the software or its source code in another project is not permitted without prior written permission from the copyright holder.
-
-See [LICENSE](LICENSE) for the full terms.
+HyperServices is released under the [MIT License](LICENSE).
